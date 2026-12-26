@@ -110,7 +110,6 @@ pub struct HudCardHandle {
     history: Arc<Mutex<VecDeque<HudCardRecord>>>,
     running: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
-    hwnd: Arc<AtomicIsize>,
     force_click_through: Arc<AtomicBool>,
 }
 
@@ -121,7 +120,6 @@ impl HudCardHandle {
             history: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_HISTORY))),
             running: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
-            hwnd: Arc::new(AtomicIsize::new(0)),
             force_click_through: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -147,28 +145,14 @@ impl HudCardHandle {
             history,
             running,
             next_id,
-            hwnd,
             force_click_through,
         }
     }
 
     pub fn set_click_through(&self, on: bool) {
         self.force_click_through.store(on, Ordering::SeqCst);
-        let raw = self.hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let hwnd = HWND(raw as *mut _);
-                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                let next = if on {
-                    ex | WS_EX_TRANSPARENT.0 as i32
-                } else {
-                    ex & !(WS_EX_TRANSPARENT.0 as i32)
-                };
-                if next != ex {
-                    let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
-                }
-            }
-        }
+        let (_, cv) = &*self.active;
+        cv.notify_one();
     }
 
     pub fn apply(&self, req: HudRequest) -> Result<Option<HudCardRecord>, String> {

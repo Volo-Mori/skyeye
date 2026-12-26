@@ -74,6 +74,9 @@ enum UiaReq {
         control_type: String,
         reply: oneshot::Sender<Option<ElementInfo>>,
     },
+    IsFocusPassword {
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 #[derive(Clone)]
@@ -166,6 +169,14 @@ impl UiaHandle {
         }
         recv.await.ok().flatten()
     }
+
+    pub fn is_focus_password_blocking(&self) -> bool {
+        let (reply, recv) = oneshot::channel();
+        if self.tx.send(UiaReq::IsFocusPassword { reply }).is_err() {
+            return false;
+        }
+        recv.blocking_recv().unwrap_or(false)
+    }
 }
 
 fn control_type_name(id: i32) -> &'static str {
@@ -254,6 +265,9 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                         UiaReq::ElementAtPoint { reply, .. }
                         | UiaReq::FindElement { reply, .. } => {
                             let _ = reply.send(None);
+                        }
+                        UiaReq::IsFocusPassword { reply } => {
+                            let _ = reply.send(false);
                         }
                     }
                 }
@@ -645,6 +659,15 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                         }
                     }
                     let _ = reply.send(found);
+                }
+                UiaReq::IsFocusPassword { reply } => {
+                    let is_pw = automation
+                        .GetFocusedElement()
+                        .ok()
+                        .and_then(|el| el.CurrentIsPassword().ok())
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let _ = reply.send(is_pw);
                 }
             }
         }

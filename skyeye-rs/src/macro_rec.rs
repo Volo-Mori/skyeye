@@ -200,12 +200,12 @@ pub fn macros_dir() -> PathBuf {
 
 pub fn sanitize_macro_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches(".json");
-    if trimmed.is_empty() || trimmed.len() > 48 {
+    if trimmed.is_empty() || trimmed.len() > 48 || trimmed.contains("..") {
         return None;
     }
     if !trimmed
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
         return None;
     }
@@ -236,6 +236,12 @@ impl MacroHandle {
 
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::SeqCst)
+    }
+
+    pub fn shutdown(&self) {
+        if self.is_recording() {
+            let _ = self.stop(None, false);
+        }
     }
 
     pub fn start(&self) -> Result<(), String> {
@@ -311,6 +317,11 @@ impl MacroHandle {
                             push_step(&st_clone, &steps_clone, step);
                         }
                         RawHookEvent::KeyDown { vk, scan, dt_ms } => {
+                            // Never record keystrokes directed at password input fields
+                            if st_clone.uia.is_focus_password_blocking() {
+                                last_type_at = None;
+                                continue;
+                            }
                             let ctrl = is_down(VK_CONTROL.0) || is_down(VK_LCONTROL.0) || is_down(VK_RCONTROL.0);
                             let alt = is_down(VK_MENU.0) || is_down(VK_LMENU.0) || is_down(VK_RMENU.0);
                             let win = is_down(VK_LWIN.0) || is_down(VK_RWIN.0);
@@ -699,4 +710,20 @@ pub fn load_macro(name_or_path: &str) -> Result<MacroFile, String> {
     }
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     serde_json::from_str::<MacroFile>(&raw).map_err(|e| format!("invalid macro JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_macro_name_blocks_traversal_and_spaces() {
+        assert_eq!(sanitize_macro_name("notepad_flow-1"), Some("notepad_flow-1".to_string()));
+        assert_eq!(sanitize_macro_name("my_macro.json"), Some("my_macro".to_string()));
+        assert_eq!(sanitize_macro_name("../evil"), None);
+        assert_eq!(sanitize_macro_name("a..b"), None);
+        assert_eq!(sanitize_macro_name("with space"), None);
+        assert_eq!(sanitize_macro_name("dir\\name"), None);
+        assert_eq!(sanitize_macro_name(""), None);
+    }
 }

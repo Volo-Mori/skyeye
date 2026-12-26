@@ -92,8 +92,11 @@ async fn reject_with_drain(req: Request, code: StatusCode, msg: &str) -> Respons
 }
 
 /// Hardened middleware: loopback Host allowlist, strict CSRF guard, Bearer auth.
-/// Browser `Origin: http://127.0.0.1:<port>` is permitted ONLY on `/overlay` and `/overlay/preview`
-/// (with valid Bearer auth). All other endpoints reject ANY Origin / Sec-Fetch-Site header.
+/// Browser `Origin: http://127.0.0.1:<port>` is permitted ONLY on read/UI-safe Studio routes
+/// (`/overlay`, `/overlay/preview`, `/hud`, `/events`, `/xray`, `/macro/list`, `/macro/start`,
+/// `/macro/stop`, `GET /journal`) with valid Bearer auth. Execution & destructive routes
+/// (`/act`, `/macro/run`, `/macro/delete`, `/launch`, `/stop`, `/ui`, `/frame`, `/ocr`) reject
+/// ANY browser Origin / Sec-Fetch-Site header with 403.
 async fn security_guard(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -117,7 +120,9 @@ async fn security_guard(
         || path == "/hud"
         || path == "/events"
         || path == "/xray"
-        || path.starts_with("/macro/")
+        || (path == "/macro/list" && req.method() == axum::http::Method::GET)
+        || path == "/macro/start"
+        || path == "/macro/stop"
         || (path == "/journal" && req.method() == axum::http::Method::GET);
     let expected_origin = format!("http://127.0.0.1:{}", state.port);
 
@@ -935,6 +940,7 @@ async fn run_daemon(port: u16, no_overlay: bool) {
         .expect("axum server error");
 
     esc_running.store(false, Ordering::Relaxed);
+    macro_rec.shutdown();
     if let Some(r) = radial {
         r.stop();
     }

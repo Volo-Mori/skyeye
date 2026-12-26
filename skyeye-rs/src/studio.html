@@ -339,7 +339,7 @@
         <div class="card">
           <div class="card-title">
             <span>Live Capture / Step Editor</span>
-            <button id="runEditedMacroBtn" class="primary">Play Steps</button>
+            <button id="runEditedMacroBtn" class="primary">Copy Steps JSON</button>
           </div>
           <textarea id="macroStepsEdit" style="min-height:220px;font-family:var(--mono);font-size:11px" placeholder="Recorded steps JSON appear here..."></textarea>
         </div>
@@ -697,7 +697,7 @@
     });
     const svgW = Math.max(360, cols * 170 + 20);
     const svgH = Math.max(96, Math.max(...colCnt, 1) * 62 + 24);
-    const col = card.color || "#22D3EE";
+    const col = /^#[0-9a-fA-F]{6}$/.test(card.color || "") ? card.color : "#22D3EE";
     let svg = `<svg class="diag" viewBox="0 0 ${svgW} ${svgH}" xmlns="http://www.w3.org/2000/svg">
       <defs><marker id="arr-${card.id}" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
       <path d="M0,1 L7,4 L0,7 Z" fill="${col}"/></marker></defs>`;
@@ -720,6 +720,8 @@
     return svg + "</svg>";
   }
 
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+
   async function loadHudFeed() {
     try {
       const data = await api("GET", "/hud");
@@ -730,7 +732,7 @@
         div.className = "feed-item";
         const head = document.createElement("div");
         head.className = "feed-head";
-        head.innerHTML = `<strong>${c.title} <span class="ver">${c.mode}</span></strong>`;
+        head.innerHTML = `<strong>${esc(c.title)} <span class="ver">${esc(c.mode)}</span></strong>`;
         const cp = document.createElement("button");
         cp.className = "mini"; cp.textContent = "Copy";
         cp.onclick = () => navigator.clipboard.writeText(c.text || JSON.stringify(c));
@@ -783,10 +785,10 @@
     if (target) {
       lastXray = target;
       $("xrayMeta").innerHTML =
-        `<b>Name:</b> ${target.name || "(none)"}<br>` +
-        `<b>Type:</b> ${target.control_type || "?"} @ (${target.x}, ${target.y})<br>` +
-        `<b>AutoId:</b> ${target.automation_id || "(none)"}<br>` +
-        `<b>Window:</b> ${target.window || "(unknown)"}`;
+        `<b>Name:</b> ${esc(target.name || "(none)")}<br>` +
+        `<b>Type:</b> ${esc(target.control_type || "?")} @ (${Number(target.x) || 0}, ${Number(target.y) || 0})<br>` +
+        `<b>AutoId:</b> ${esc(target.automation_id || "(none)")}<br>` +
+        `<b>Window:</b> ${esc(target.window || "(unknown)")}`;
     }
   }
 
@@ -802,18 +804,15 @@
         const row = document.createElement("div");
         row.className = "feed-item";
         row.style.display = "flex"; row.style.alignItems = "center"; row.style.gap = "8px";
-        row.innerHTML = `<strong>${m.name}</strong><span class="ver">${m.steps} steps</span><div style="flex:1"></div>`;
-        const play = document.createElement("button");
-        play.className = "primary"; play.textContent = "Play";
-        play.onclick = async () => {
+        row.innerHTML = `<strong>${esc(m.name)}</strong><span class="ver">${Number(m.steps) || 0} steps</span><div style="flex:1"></div>`;
+        const cpCmd = document.createElement("button");
+        cpCmd.className = "primary"; cpCmd.textContent = "Copy CLI Run";
+        cpCmd.onclick = () => {
           const sp = Number($("macroSpeed").value);
-          const r = await api("POST", "/macro/run", { name: m.name, speed: sp });
-          pill("Played " + m.name + " (" + r.executed + " steps, " + r.total_ms + " ms)", "ok");
+          navigator.clipboard.writeText(`skyeye.exe run ${m.name} --speed ${sp}`);
+          pill(`Copied: skyeye.exe run ${m.name} --speed ${sp}`, "ok");
         };
-        const del = document.createElement("button");
-        del.className = "mini"; del.textContent = "Delete";
-        del.onclick = async () => { await api("POST", "/macro/delete", { name: m.name }); loadMacros(); };
-        row.append(play, del);
+        row.append(cpCmd);
         list.appendChild(row);
       });
     } catch (e) { pill(e.message, "err"); }
@@ -873,13 +872,9 @@
       pill("Saved macro: " + res.name, "ok");
     }
   };
-  $("runEditedMacroBtn").onclick = async () => {
-    try {
-      const steps = JSON.parse($("macroStepsEdit").value || "[]");
-      const sp = Number($("macroSpeed").value);
-      const r = await api("POST", "/macro/run", { steps, speed: sp });
-      pill("Played edited steps (" + r.executed + " in " + r.total_ms + " ms)", "ok");
-    } catch (e) { pill("Invalid steps JSON: " + e.message, "err"); }
+  $("runEditedMacroBtn").onclick = () => {
+    navigator.clipboard.writeText($("macroStepsEdit").value || "[]");
+    pill("Copied steps JSON — run via CLI/MCP (/macro/run blocks browser Origin)", "ok");
   };
 
   $("flickBtn").onclick = () => {

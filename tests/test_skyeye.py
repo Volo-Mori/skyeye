@@ -674,6 +674,32 @@ class SkyEyeV10Tests(unittest.TestCase):
         self.assertTrue(mr["ok"])
         self.assertEqual(mr["executed"], 0)
 
+        # Dangerous execution/destructive routes reject even same-origin browser Origin with 403
+        tok = _load_token()
+        for blocked_path, blocked_body in [
+            ("/macro/run", {"steps": []}),
+            ("/macro/delete", {"name": "nope"}),
+            ("/launch", {"app": "notepad"}),
+            ("/stop", {}),
+        ]:
+            req_blk = urllib.request.Request(
+                f"{BASE}{blocked_path}",
+                data=json.dumps(blocked_body).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": BASE,
+                    "Sec-Fetch-Site": "same-origin",
+                    "Authorization": f"Bearer {tok}",
+                },
+            )
+            with self.assertRaises(urllib.error.HTTPError, msg=blocked_path) as ctx_blk:
+                urllib.request.urlopen(req_blk, timeout=5)
+            try:
+                self.assertEqual(ctx_blk.exception.code, 403, blocked_path)
+            finally:
+                ctx_blk.exception.close()
+
         # 4. /events SSE auth & Origin guard
         with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
             urllib.request.urlopen(f"{BASE}/events", timeout=5)
@@ -682,7 +708,6 @@ class SkyEyeV10Tests(unittest.TestCase):
         finally:
             ctx_unauth.exception.close()
 
-        tok = _load_token()
         bad_sse = urllib.request.Request(
             f"{BASE}/events",
             headers={"Origin": "https://evil.com", "Authorization": f"Bearer {tok}"},

@@ -604,7 +604,6 @@ pub struct OverlayHandle {
     preview_mode: Arc<AtomicU8>,
     preview_until_ms: Arc<AtomicU64>,
     origin_instant: Instant,
-    hwnd: Arc<AtomicIsize>,
     force_click_through: Arc<AtomicBool>,
     dragging_flag: Arc<AtomicBool>,
     bounds: Arc<Mutex<(i32, i32, i32, i32)>>,
@@ -626,7 +625,6 @@ impl OverlayHandle {
             preview_mode: Arc::new(AtomicU8::new(STATE_IDLE)),
             preview_until_ms: Arc::new(AtomicU64::new(0)),
             origin_instant: Instant::now(),
-            hwnd: Arc::new(AtomicIsize::new(0)),
             force_click_through: Arc::new(AtomicBool::new(false)),
             dragging_flag: Arc::new(AtomicBool::new(false)),
             bounds: Arc::new(Mutex::new((1600, 860, BASE_W, BASE_H))),
@@ -686,7 +684,6 @@ impl OverlayHandle {
             preview_mode,
             preview_until_ms,
             origin_instant,
-            hwnd,
             force_click_through,
             dragging_flag,
             bounds,
@@ -715,23 +712,9 @@ impl OverlayHandle {
     }
 
     pub fn set_click_through(&self, on: bool) {
+        // Apply purely via atomic flag; the owning overlay thread updates GWL_EXSTYLE
+        // without blocking the Tokio HTTP thread on a cross-thread SetWindowLongW.
         self.force_click_through.store(on, Ordering::SeqCst);
-        let raw = self.hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let hwnd = HWND(raw as *mut _);
-                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                let want_ct = on || !self.get_config().free_move;
-                let next = if want_ct {
-                    ex | WS_EX_TRANSPARENT.0 as i32
-                } else {
-                    ex & !(WS_EX_TRANSPARENT.0 as i32)
-                };
-                if next != ex {
-                    let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
-                }
-            }
-        }
     }
 
     pub fn set_mode(&self, mode: &str) {
@@ -2793,7 +2776,6 @@ mod tests {
             preview_mode: Arc::new(AtomicU8::new(STATE_IDLE)),
             preview_until_ms: Arc::new(AtomicU64::new(0)),
             origin_instant: Instant::now(),
-            hwnd: Arc::new(AtomicIsize::new(0)),
             force_click_through: Arc::new(AtomicBool::new(false)),
             dragging_flag: Arc::new(AtomicBool::new(false)),
             bounds: Arc::new(Mutex::new((0, 0, BASE_W, BASE_H))),
