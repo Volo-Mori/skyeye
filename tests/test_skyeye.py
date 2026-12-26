@@ -292,81 +292,154 @@ class SkyEyeV10Tests(unittest.TestCase):
 
     def test_overlay_get_and_live_switching(self) -> None:
         if not os.environ.get("SKYEYE_BIN"):
-            self.skipTest("/overlay endpoint requires Rust skyeye.exe v2.1.0+")
+            self.skipTest("/overlay endpoint requires Rust skyeye.exe v2.2.0+")
         ui_file = TOKEN_FILE.parent / "ui.json"
-        had_ui_file = ui_file.exists()
-        orig_raw = ui_file.read_text(encoding="utf-8") if had_ui_file else None
 
+        g = _req("GET", "/overlay")
+        self.assertTrue(g["ok"])
+        self.assertIn("config", g)
+        for s in ("jarvis", "arc", "ring", "orb", "radar", "matrix", "waveform", "off"):
+            self.assertIn(s, g["styles"])
+        for th in ("cyber", "crimson", "amber", "emerald", "violet", "mono"):
+            self.assertIn(th, g["themes"])
+        for rp in ("theme", "combat", "stealth", "overdrive", "rainbow"):
+            self.assertIn(rp, g["reactive_presets"])
+
+        p1 = _req(
+            "POST",
+            "/overlay",
+            {
+                "style": "radar",
+                "theme": "crimson",
+                "reactive_preset": "combat",
+                "accent": "#11aabb",
+                "state_colors": {"idle": "#00a8ff", "acting": "#ff2442"},
+                "position": "top-center",
+                "margin_x": 40,
+                "margin_y": 32,
+                "scale": 1.25,
+                "opacity": 0.75,
+                "idle_dim": 0.5,
+                "fps": 60,
+                "speed": 1.6,
+                "glow": 1.4,
+                "breathing": False,
+                "show_ticks": False,
+                "show_bar": False,
+                "rgb_cycle": False,
+                "action_flash": True,
+                "save_preset": "TestCombat",
+            },
+        )
+        self.assertTrue(p1["ok"])
+        cfg1 = p1["config"]
+        self.assertEqual(cfg1["style"], "radar")
+        self.assertEqual(cfg1["reactive_preset"], "combat")
+        self.assertEqual(cfg1["accent"], "#11AABB")
+        self.assertEqual(cfg1["state_colors"]["idle"], "#00A8FF")
+        self.assertEqual(cfg1["state_colors"]["acting"], "#FF2442")
+        self.assertEqual(cfg1["position"], "top-center")
+        self.assertEqual(cfg1["margin_x"], 40)
+        self.assertEqual(cfg1["fps"], 60)
+        self.assertIn("TestCombat", cfg1["presets"])
+
+        # Verify persisted to ui.json
+        self.assertTrue(ui_file.exists())
+        saved = json.loads(ui_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["style"], "radar")
+        self.assertEqual(saved["state_colors"]["acting"], "#FF2442")
+
+        # Switching theme without accent clears custom accent; delete test preset
+        p2 = _req(
+            "POST",
+            "/overlay",
+            {"theme": "emerald", "style": "waveform", "delete_preset": "TestCombat"},
+        )
+        self.assertTrue(p2["ok"])
+        self.assertEqual(p2["config"]["theme"], "emerald")
+        self.assertEqual(p2["config"]["style"], "waveform")
+        self.assertIsNone(p2["config"]["accent"])
+        self.assertNotIn("TestCombat", p2["config"]["presets"])
+
+        # Preview endpoint works
+        pv = _req("POST", "/overlay/preview", {"state": "acting", "duration_ms": 500})
+        self.assertTrue(pv["ok"])
+        self.assertEqual(pv["state"], "acting")
+
+        # Studio HTML served cleanly
+        with urllib.request.urlopen(f"{BASE}/studio", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("SkyEye HUD Studio", html)
+
+        # Invalid style returns HTTP 400
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            _req("POST", "/overlay", {"style": "nope"})
         try:
-            g = _req("GET", "/overlay")
-            self.assertTrue(g["ok"])
-            self.assertIn("config", g)
-            for s in ("jarvis", "arc", "ring", "orb", "off"):
-                self.assertIn(s, g["styles"])
-            for th in ("cyber", "crimson", "amber", "emerald", "violet", "mono"):
-                self.assertIn(th, g["themes"])
-
-            p1 = _req(
-                "POST",
-                "/overlay",
-                {
-                    "style": "arc",
-                    "theme": "crimson",
-                    "accent": "#11aabb",
-                    "position": "top-left",
-                    "scale": 1.25,
-                    "opacity": 0.75,
-                },
-            )
-            self.assertTrue(p1["ok"])
-            cfg1 = p1["config"]
-            self.assertEqual(cfg1["style"], "arc")
-            self.assertEqual(cfg1["theme"], "crimson")
-            self.assertEqual(cfg1["accent"], "#11AABB")
-            self.assertEqual(cfg1["position"], "top-left")
-            self.assertAlmostEqual(cfg1["scale"], 1.25, places=3)
-            self.assertAlmostEqual(cfg1["opacity"], 0.75, places=3)
-
-            # Verify persisted to ui.json and reflected by GET /overlay
-            self.assertTrue(ui_file.exists())
-            saved = json.loads(ui_file.read_text(encoding="utf-8"))
-            self.assertEqual(saved["style"], "arc")
-            self.assertEqual(saved["accent"], "#11AABB")
-
-            # Switching theme without accent clears custom accent
-            p2 = _req("POST", "/overlay", {"theme": "emerald", "style": "orb"})
-            self.assertTrue(p2["ok"])
-            self.assertEqual(p2["config"]["theme"], "emerald")
-            self.assertEqual(p2["config"]["style"], "orb")
-            self.assertIsNone(p2["config"]["accent"])
-
-            # Invalid style returns HTTP 400
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                _req("POST", "/overlay", {"style": "nope"})
-            try:
-                self.assertEqual(ctx.exception.code, 400)
-            finally:
-                ctx.exception.close()
+            self.assertEqual(ctx.exception.code, 400)
         finally:
-            if had_ui_file and orig_raw is not None:
-                try:
-                    orig_cfg = json.loads(orig_raw)
-                    _req("POST", "/overlay", orig_cfg)
-                except Exception:
-                    ui_file.write_text(orig_raw, encoding="utf-8")
-            else:
-                _req(
-                    "POST",
-                    "/overlay",
-                    {
-                        "style": "jarvis",
-                        "theme": "cyber",
-                        "accent": None,
-                        "position": "bottom-right",
-                        "scale": 1.0,
-                        "opacity": 1.0,
-                    },
-                )
+            ctx.exception.close()
+
+    def test_overlay_origin_csrf_matrix(self) -> None:
+        if not os.environ.get("SKYEYE_BIN"):
+            self.skipTest("v2.2.0 /overlay CSRF matrix requires Rust skyeye.exe")
+        tok = _load_token()
+
+        # 1. Cross-origin https://evil.com blocked with 403 on /overlay
+        req_evil = urllib.request.Request(
+            f"{BASE}/overlay",
+            headers={"Origin": "https://evil.com", "Authorization": f"Bearer {tok}"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_evil, timeout=5)
+        try:
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            ctx.exception.close()
+
+        # 2. Exact Studio Origin allowed on /overlay ONLY with valid Bearer token
+        req_studio = urllib.request.Request(
+            f"{BASE}/overlay",
+            headers={
+                "Origin": BASE,
+                "Sec-Fetch-Site": "same-origin",
+                "Authorization": f"Bearer {tok}",
+            },
+        )
+        with urllib.request.urlopen(req_studio, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(data["ok"])
+
+        # 3. Exact Studio Origin WITHOUT Bearer still returns 401 on /overlay
+        req_noauth = urllib.request.Request(
+            f"{BASE}/overlay",
+            headers={"Origin": BASE, "Sec-Fetch-Site": "same-origin"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            urllib.request.urlopen(req_noauth, timeout=5)
+        try:
+            self.assertEqual(ctx2.exception.code, 401)
+        finally:
+            ctx2.exception.close()
+
+        # 4. /act STILL rejects even http://127.0.0.1:17777 Origin with 403
+        req_act = urllib.request.Request(
+            f"{BASE}/act",
+            data=json.dumps({"actions": [{"op": "sleep", "ms": 0}]}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": BASE,
+                "Sec-Fetch-Site": "same-origin",
+                "Authorization": f"Bearer {tok}",
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx3:
+            urllib.request.urlopen(req_act, timeout=5)
+        try:
+            self.assertEqual(ctx3.exception.code, 403)
+        finally:
+            ctx3.exception.close()
 
 
 if __name__ == "__main__":

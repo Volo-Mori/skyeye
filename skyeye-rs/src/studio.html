@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyEye HUD Studio</title>
+<style>
+  :root {
+    --bg: #0a0e14;
+    --panel: #111722;
+    --panel-2: #161f2e;
+    --border: #233044;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #22d3ee;
+    --accent-dim: rgba(34, 211, 238, 0.14);
+    --danger: #f43f5e;
+    --ok: #10b981;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 20px 48px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--accent); box-shadow: 0 0 12px var(--accent);
+  }
+  h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
+  .ver { font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 2px 7px; border: 1px solid var(--border); border-radius: 99px; }
+  .status-pill {
+    font-family: var(--mono); font-size: 11px; padding: 4px 10px; border-radius: 99px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .status-pill.ok { color: var(--ok); border-color: rgba(16,185,129,0.4); }
+  .status-pill.err { color: var(--danger); border-color: rgba(244,63,94,0.45); }
+  .preview-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 14px; margin-bottom: 18px;
+  }
+  .preview-bar .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 4px; }
+  .spacer { flex: 1; }
+  button, select, input[type="text"] {
+    font-family: inherit; font-size: 12px; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 11px; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  button:hover { border-color: #3a4f6e; background: #1c283b; }
+  button.active { border-color: var(--accent); background: var(--accent-dim); color: #fff; }
+  button.danger { color: #fda4af; border-color: rgba(244,63,94,0.35); }
+  button.danger:hover { border-color: var(--danger); background: rgba(244,63,94,0.14); }
+  input[type="text"] { cursor: text; }
+  .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; grid-column: span 6;
+  }
+  .card.full { grid-column: span 12; }
+  @media (max-width: 820px) { .card { grid-column: span 12; } }
+  .card h2 {
+    margin: 0 0 12px; font-size: 12px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 0.07em; color: var(--muted);
+  }
+  .styles-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  @media (max-width: 640px) { .styles-grid { grid-template-columns: repeat(2, 1fr); } }
+  .style-card {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+    padding: 10px; text-align: left; background: var(--panel-2);
+  }
+  .style-card .name { font-weight: 600; font-size: 13px; }
+  .style-card .desc { font-size: 11px; color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .swatch-btn { display: inline-flex; align-items: center; gap: 7px; }
+  .swatch { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.25); }
+  .state-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  @media (max-width: 720px) { .state-grid { grid-template-columns: repeat(2, 1fr); } }
+  .state-box {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .state-box span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .picker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  input[type="color"] {
+    width: 34px; height: 26px; padding: 0; border: 1px solid var(--border);
+    border-radius: 5px; background: transparent; cursor: pointer;
+  }
+  .mini-x { padding: 2px 7px; font-size: 11px; color: var(--muted); }
+  .slider-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 18px; }
+  @media (max-width: 640px) { .slider-list { grid-template-columns: 1fr; } }
+  .slider-item label {
+    display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; color: var(--text);
+  }
+  .slider-item label b { font-family: var(--mono); font-weight: 500; color: var(--accent); }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .checks { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 12px; }
+  .chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+  .chk input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+  .pos-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .preset-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .preset-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 3px 5px;
+  }
+  .preset-chip button { border: none; padding: 4px 8px; background: transparent; }
+  #authBox {
+    display: none; background: #1c1518; border: 1px solid rgba(244,63,94,0.45);
+    border-radius: var(--radius); padding: 12px 14px; margin-bottom: 16px; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="dot"></div>
+      <h1>SkyEye HUD Studio</h1>
+      <span class="ver">v2.2.0</span>
+    </div>
+    <div id="statusPill" class="status-pill">Connecting...</div>
+  </header>
+
+  <div id="authBox">
+    <span style="color:#fda4af">Bearer token required (open via tray "Open HUD Studio..." or paste from %LOCALAPPDATA%\SkyEye\token):</span>
+    <input id="tokInput" type="text" placeholder="64-char hex bearer token" style="width:320px;font-family:var(--mono)">
+    <button id="tokBtn">Connect</button>
+  </div>
+
+  <div class="preview-bar">
+    <span class="lbl">Preview State (2s)</span>
+    <button data-preview="idle">Idle</button>
+    <button data-preview="acting">Acting</button>
+    <button data-preview="speaking">Speaking</button>
+    <button data-preview="paused">Paused</button>
+    <button data-preview="stopped">Stopped</button>
+    <div class="spacer"></div>
+    <button id="resetBtn" class="danger">Reset Defaults</button>
+  </div>
+
+  <div class="grid">
+    <div class="card full">
+      <h2>HUD Style (8 Native)</h2>
+      <div id="stylesGrid" class="styles-grid"></div>
+    </div>
+
+    <div class="card">
+      <h2>Reactive Preset</h2>
+      <div id="reactiveRow" class="row" style="margin-bottom:14px"></div>
+      <h2>Color Theme &amp; Accent</h2>
+      <div id="themeRow" class="row" style="margin-bottom:10px"></div>
+      <div class="row">
+        <span style="color:var(--muted)">Custom Accent:</span>
+        <input id="accentPicker" type="color" value="#22D3EE">
+        <input id="accentText" type="text" placeholder="#RRGGBB" style="width:94px;font-family:var(--mono)">
+        <button id="clearAccent" class="mini-x">Clear</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Position &amp; Frame Rate</h2>
+      <div id="posGrid" class="pos-grid" style="margin-bottom:14px"></div>
+      <div class="row">
+        <span style="color:var(--muted)">FPS:</span>
+        <div id="fpsRow" class="row"></div>
+      </div>
+    </div>
+
+    <div class="card full">
+      <h2>Per-State Color Overrides <span style="font-weight:400;text-transform:none">(clear = fallback to reactive preset / theme)</span></h2>
+      <div id="stateColorsGrid" class="state-grid"></div>
+    </div>
+
+    <div class="card full">
+      <h2>Motion, Glow &amp; Layout Knobs</h2>
+      <div id="slidersGrid" class="slider-list"></div>
+      <div id="checksRow" class="checks"></div>
+    </div>
+
+    <div class="card full">
+      <h2>Saved Presets</h2>
+      <div class="row">
+        <input id="presetName" type="text" placeholder="Preset name (e.g. Night Mode)" style="width:230px">
+        <button id="savePresetBtn">Save Current as Preset</button>
+      </div>
+      <div id="presetList" class="preset-list"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const STYLE_META = {
+    jarvis:   ["JARVIS",   "HUD rings + LED matrix"],
+    arc:      ["Arc Core", "Segmented energy reactor"],
+    ring:     ["Neon Ring","Minimal orbiting halo"],
+    orb:      ["Plasma",   "Floating filament sphere"],
+    radar:    ["Radar",    "Sweeping sonar + blips"],
+    matrix:   ["Matrix",   "Digital rain LED grid"],
+    waveform: ["Waveform", "Oscilloscope + EQ bars"],
+    off:      ["Off",      "Hidden / headless"]
+  };
+  const REACTIVE_META = {
+    theme:     "Theme Default",
+    combat:    "Combat (Blue Idle / Red Acting)",
+    stealth:   "Stealth (Silver / Cyan)",
+    overdrive: "Overdrive (Green / Magenta)",
+    rainbow:   "Rainbow Cycle"
+  };
+  const THEME_SWATCH = {
+    cyber: "#22D3EE", crimson: "#F43F5E", amber: "#F59E0B",
+    emerald: "#10B981", violet: "#8B5CF6", mono: "#D4D4D8"
+  };
+  const SLIDERS = [
+    ["scale", "Scale", 0.6, 1.5, 0.05, v => v.toFixed(2) + "x"],
+    ["opacity", "Opacity", 0.2, 1.0, 0.05, v => Math.round(v * 100) + "%"],
+    ["idle_dim", "Idle Dim (>3s)", 0.1, 1.0, 0.05, v => Math.round(v * 100) + "%"],
+    ["speed", "Anim Speed", 0.2, 3.0, 0.1, v => v.toFixed(1) + "x"],
+    ["acting_speed_boost", "Acting Boost", 1.0, 5.0, 0.1, v => v.toFixed(1) + "x"],
+    ["glow", "Glow Strength", 0.0, 2.0, 0.1, v => v.toFixed(1) + "x"],
+    ["margin_x", "Margin X", 0, 200, 2, v => v + " px"],
+    ["margin_y", "Margin Y", 0, 200, 2, v => v + " px"]
+  ];
+  const CHECKS = [
+    ["breathing", "Breathing Pulse"],
+    ["show_ticks", "Outer Ticks"],
+    ["show_bar", "Activity Bar"],
+    ["action_flash", "Action Shockwave"],
+    ["rgb_cycle", "RGB Rainbow"]
+  ];
+  const STATES = ["idle", "acting", "speaking", "paused", "stopped"];
+
+  let token = location.hash.replace(/^#/, "").trim();
+  let state = null;
+  let timer = null;
+  let pending = {};
+
+  const $ = id => document.getElementById(id);
+  const setPill = (txt, cls) => {
+    const el = $("statusPill");
+    el.textContent = txt;
+    el.className = "status-pill " + (cls || "");
+  };
+
+  async function api(method, path, body) {
+    if (!token) { $("authBox").style.display = "flex"; throw new Error("missing token"); }
+    const res = await fetch(path, {
+      method,
+      headers: {
+        "Authorization": "Bearer " + token,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {})
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (res.status === 401) $("authBox").style.display = "flex";
+      throw new Error(data.error || ("HTTP " + res.status));
+    }
+    $("authBox").style.display = "none";
+    return data;
+  }
+
+  function queuePatch(patch, immediate) {
+    Object.assign(pending, patch);
+    if (patch.state_colors) {
+      pending.state_colors = Object.assign({}, pending.state_colors || {}, patch.state_colors);
+    }
+    clearTimeout(timer);
+    const run = async () => {
+      const p = pending; pending = {};
+      try {
+        const res = await api("POST", "/overlay", p);
+        state.config = res.config;
+        render();
+        setPill("Saved • " + state.config.style + " / " + state.config.reactive_preset, "ok");
+      } catch (e) {
+        setPill(e.message, "err");
+      }
+    };
+    if (immediate) run(); else timer = setTimeout(run, 45);
+  }
+
+  function render() {
+    if (!state) return;
+    const c = state.config;
+
+    $("stylesGrid").innerHTML = "";
+    state.styles.forEach(s => {
+      const [name, desc] = STYLE_META[s] || [s, ""];
+      const b = document.createElement("button");
+      b.className = "style-card" + (c.style === s ? " active" : "");
+      b.innerHTML = `<span class="name">${name}</span><span class="desc">${desc}</span>`;
+      b.onclick = () => queuePatch({ style: s }, true);
+      $("stylesGrid").appendChild(b);
+    });
+
+    $("reactiveRow").innerHTML = "";
+    state.reactive_presets.forEach(rp => {
+      const b = document.createElement("button");
+      b.className = c.reactive_preset === rp ? "active" : "";
+      b.textContent = REACTIVE_META[rp] || rp;
+      b.onclick = () => queuePatch({ reactive_preset: rp }, true);
+      $("reactiveRow").appendChild(b);
+    });
+
+    $("themeRow").innerHTML = "";
+    state.themes.forEach(th => {
+      const b = document.createElement("button");
+      b.className = "swatch-btn" + (!c.accent && c.theme === th ? " active" : "");
+      b.innerHTML = `<span class="swatch" style="background:${THEME_SWATCH[th] || '#888'}"></span>${th}`;
+      b.onclick = () => queuePatch({ theme: th, reactive_preset: "theme" }, true);
+      $("themeRow").appendChild(b);
+    });
+
+    $("accentPicker").value = c.accent || THEME_SWATCH[c.theme] || "#22D3EE";
+    $("accentText").value = c.accent || "";
+
+    $("posGrid").innerHTML = "";
+    state.positions.forEach(pos => {
+      const b = document.createElement("button");
+      b.className = c.position === pos ? "active" : "";
+      b.textContent = pos;
+      b.onclick = () => queuePatch({ position: pos }, true);
+      $("posGrid").appendChild(b);
+    });
+
+    $("fpsRow").innerHTML = "";
+    state.fps_options.forEach(f => {
+      const b = document.createElement("button");
+      b.className = c.fps === f ? "active" : "";
+      b.textContent = f + " FPS";
+      b.onclick = () => queuePatch({ fps: f }, true);
+      $("fpsRow").appendChild(b);
+    });
+
+    $("stateColorsGrid").innerHTML = "";
+    STATES.forEach(st => {
+      const val = (c.state_colors && c.state_colors[st]) || "";
+      const box = document.createElement("div");
+      box.className = "state-box";
+      box.innerHTML = `<span>${st}</span>
+        <div class="picker-row">
+          <input type="color" value="${val || '#22D3EE'}" data-st="${st}">
+          <span style="font-family:var(--mono);font-size:11px;color:${val ? 'var(--text)' : 'var(--muted)'}">${val || 'auto'}</span>
+          <button class="mini-x" data-clr="${st}" title="Reset to theme">×</button>
+        </div>`;
+      box.querySelector("input").oninput = e => {
+        const sc = {}; sc[st] = e.target.value;
+        queuePatch({ state_colors: sc }, false);
+      };
+      box.querySelector("button").onclick = () => {
+        const sc = {}; sc[st] = null;
+        queuePatch({ state_colors: sc }, true);
+      };
+      $("stateColorsGrid").appendChild(box);
+    });
+
+    $("slidersGrid").innerHTML = "";
+    SLIDERS.forEach(([key, label, min, max, step, fmt]) => {
+      const val = Number(c[key]);
+      const div = document.createElement("div");
+      div.className = "slider-item";
+      div.innerHTML = `<label><span>${label}</span><b>${fmt(val)}</b></label>
+        <input type="range" min="${min}" max="${max}" step="${step}" value="${val}">`;
+      const inp = div.querySelector("input");
+      const out = div.querySelector("b");
+      inp.oninput = e => {
+        const n = Number(e.target.value);
+        out.textContent = fmt(n);
+        queuePatch({ [key]: n }, false);
+      };
+      $("slidersGrid").appendChild(div);
+    });
+
+    $("checksRow").innerHTML = "";
+    CHECKS.forEach(([key, label]) => {
+      const lbl = document.createElement("label");
+      lbl.className = "chk";
+      lbl.innerHTML = `<input type="checkbox" ${c[key] ? "checked" : ""}><span>${label}</span>`;
+      lbl.querySelector("input").onchange = e => queuePatch({ [key]: e.target.checked }, true);
+      $("checksRow").appendChild(lbl);
+    });
+
+    $("presetList").innerHTML = "";
+    const presets = c.presets || {};
+    Object.keys(presets).forEach(name => {
+      const chip = document.createElement("div");
+      chip.className = "preset-chip";
+      const loadBtn = document.createElement("button");
+      loadBtn.textContent = name;
+      loadBtn.onclick = () => queuePatch({ load_preset: name }, true);
+      const delBtn = document.createElement("button");
+      delBtn.className = "mini-x";
+      delBtn.textContent = "×";
+      delBtn.onclick = () => queuePatch({ delete_preset: name }, true);
+      chip.append(loadBtn, delBtn);
+      $("presetList").appendChild(chip);
+    });
+  }
+
+  $("accentPicker").oninput = e => queuePatch({ accent: e.target.value, reactive_preset: "theme" }, false);
+  $("accentText").onchange = e => queuePatch({ accent: e.target.value.trim() || null, reactive_preset: "theme" }, true);
+  $("clearAccent").onclick = () => queuePatch({ accent: null }, true);
+  $("resetBtn").onclick = () => queuePatch({ reset: true }, true);
+  $("savePresetBtn").onclick = () => {
+    const n = $("presetName").value.trim();
+    if (!n) return;
+    $("presetName").value = "";
+    queuePatch({ save_preset: n }, true);
+  };
+  document.querySelectorAll("[data-preview]").forEach(b => {
+    b.onclick = async () => {
+      try {
+        await api("POST", "/overlay/preview", { state: b.dataset.preview, duration_ms: 2000 });
+        setPill("Previewing: " + b.dataset.preview + " (2s)", "ok");
+      } catch (e) { setPill(e.message, "err"); }
+    };
+  });
+  $("tokBtn").onclick = () => {
+    token = $("tokInput").value.trim();
+    init();
+  };
+
+  async function init() {
+    try {
+      state = await api("GET", "/overlay");
+      render();
+      setPill("Connected • " + state.config.style + " / " + state.config.reactive_preset, "ok");
+    } catch (e) {
+      setPill(e.message, "err");
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

@@ -8,6 +8,7 @@ use crate::overlay::OverlayHandle;
 use crate::uia::UiaHandle;
 
 pub struct AppState {
+    pub port: u16,
     pub auth_token: String,
     pub paused: AtomicBool,
     pub pause_reason: Mutex<String>,
@@ -27,6 +28,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
+        port: u16,
         auth_token: String,
         screen_w: i32,
         screen_h: i32,
@@ -34,6 +36,7 @@ impl AppState {
         overlay: OverlayHandle,
     ) -> Self {
         Self {
+            port,
             auth_token,
             paused: AtomicBool::new(false),
             pause_reason: Mutex::new(String::new()),

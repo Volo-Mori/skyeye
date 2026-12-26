@@ -1,10 +1,10 @@
-# SkyEye v2.1.0
+# SkyEye v2.2.0
 
-Fast, local, zero-API-key Windows desktop control daemon (**1.92 MB single native Rust `.exe`**) + MCP screen/audio perception server (`skyeye-sense`).
+Fast, local, zero-API-key Windows desktop control daemon (**2.14 MB single native Rust `.exe`**) + MCP screen/audio perception server (`skyeye-sense`).
 
 - **Zero Tkinter / zero C# / zero Python runtime required** for core desktop control.
-- **Hardened localhost API** on `127.0.0.1:17777` (Bearer auth, loopback `Host` allowlist, `Origin`/`Sec-Fetch-Site` CSRF blocking).
-- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with generation-scoped refs, batched `SendInput` Unicode typing/clicks (including lossless Win11 Notepad `EM_REPLACESEL`), customizable click-through `UpdateLayeredWindow` HUD (`WDA_EXCLUDEFROMCAPTURE`) + native Win32 system tray menu, double-`Esc` pause, `BitBlt` + JPEG `/frame`, and `windows::Media::Ocr`.
+- **Hardened localhost API** on `127.0.0.1:17777` (Bearer auth, loopback `Host` allowlist, strict `Origin`/`Sec-Fetch-Site` CSRF blocking).
+- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with generation-scoped refs, batched `SendInput` Unicode typing/clicks (including lossless Win11 Notepad `EM_REPLACESEL`), customizable 8-style `UpdateLayeredWindow` HUD (`WDA_EXCLUDEFROMCAPTURE`) + embedded zero-dep **HUD Studio** (`/studio`) + native Win32 system tray menu, double-`Esc` pause, `BitBlt` + JPEG `/frame`, and `windows::Media::Ocr`.
 
 ## Benchmarks: v1.0.0 (Python + C#) vs v2.0.0 (Native Rust)
 
@@ -17,7 +17,7 @@ Fast, local, zero-API-key Windows desktop control daemon (**1.92 MB single nativ
 | `/ui` warm (avg) | `30.1 ms` | **`24.7 ms`** | 1.2× faster |
 | `/frame` (`BitBlt` + JPEG 1280w) | — | **`43.0 ms`** | native Rust |
 | `/ocr` (WinRT OCR) | `~93 ms` (Python) | **`118.4 ms`** | native Rust (in-daemon) |
-| Core binary size | Python + `.NET` + `FastUIA.exe` | **`1.92 MB`** (v2.1.0 w/ HUD + tray) | single `.exe` |
+| Core binary size | Python + `.NET` + `FastUIA.exe` | **`2.14 MB`** (v2.2.0 w/ HUD Studio + tray) | single `.exe` |
 
 *Pure-RAM 30 FPS replay (`sense/`): `~151 ms` encode via `ddagrab` + `h264_nvenc` + WASAPI loopback audio.*
 
@@ -80,44 +80,53 @@ Add to your MCP client config:
 }
 ```
 
-## Customizable Overlay, Tray Menu & `/overlay` API (v2.1.0)
+## Customizable HUD, Embedded Studio & `/overlay` API (v2.2.0)
 
-SkyEye's click-through HUD (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`, invisible to screenshots/recordings) is customizable live with zero restart, and persists preferences to `%LOCALAPPDATA%\SkyEye\ui.json` (auto-created with defaults if missing).
+SkyEye's click-through HUD (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`, invisible to screenshots/recordings) is customizable live with zero restart, and persists all settings and named presets to `%LOCALAPPDATA%\SkyEye\ui.json` (auto-created with defaults if missing, 64 KiB read guard, atomic writes).
 
-### Overlay Styles (`style`)
+### 8 Native Overlay Styles (`style`)
 | Style | Description |
 |---|---|
 | `jarvis` *(default)* | 140×152 concentric counter-rotating HUD rings + 17×17 LED dot-matrix sphere + 11-cell activity bar |
 | `arc` | Segmented radial energy reactor core with rotating 30-tick reticle and smooth bloom |
 | `ring` | Minimal ultra-thin neon halo ring with orbiting comet tail and breathing echo |
 | `orb` | Compact floating plasma orb with internal interference filaments |
+| `radar` | Sweeping sonar beam + concentric range rings + activity target blips |
+| `matrix` | Circular digital-rain LED matrix core |
+| `waveform` | Horizontal sci-fi oscilloscope trace + 19-band equalizer bars |
 | `off` | Hidden / headless overlay (tray icon remains active so you can re-enable anytime) |
 
-### Color Themes (`theme`) & Custom Accent (`accent`)
-- **Built-in themes:** `cyber` *(default teal/cyan/mint)*, `crimson` *(red/gold)*, `amber` *(tactical orange/gold)*, `emerald` *(matrix green)*, `violet` *(synthwave purple)*, `mono` *(stealth white/silver)*.
-- **Custom hex accent:** Set `"accent": "#RRGGBB"` to tint any style with a custom color (`null` or switching preset themes clears it).
-- **Layout:** `position` (`top-right`, `top-left`, `bottom-right` *(default)*, `bottom-left`), `scale` (`0.6`–`1.5`), `opacity` (`0.2`–`1.0`).
+### Reactive Modes, Themes & Per-State Colors
+- **Reactive Presets (`reactive_preset`):**
+  - `theme` *(default)* — uses your chosen theme or custom hex accent.
+  - `combat` — calm electric blue (`#00A8FF`) when idle → crimson red (`#FF2442`) when acting → gold when speaking.
+  - `stealth` — dim silver (`#8899AA`) idle → bright cyan (`#00F0FF`) acting.
+  - `overdrive` — emerald (`#00FF88`) idle → plasma magenta (`#FF00AA`) acting.
+  - `rainbow` — continuous smooth RGB hue cycle.
+- **Built-in Themes (`theme`) + Custom Accent (`accent`):** `cyber`, `crimson`, `amber`, `emerald`, `violet`, `mono`, or `"accent": "#RRGGBB"`.
+- **Per-State Overrides (`state_colors`):** Independent `#RRGGBB` overrides for `idle`, `acting`, `speaking`, `paused`, and `stopped` (`null` falls back to active reactive preset/theme).
 
-### Native Win32 System Tray Menu
-Right-click the **SkyEye** icon in the Windows notification area (built with pure `Shell_NotifyIconW` + `CreatePopupMenu`, zero external GUI crates) to switch **Style**, **Theme**, **Position**, **Scale**, **Opacity**, **Pause/Resume Automation**, or **Quit SkyEye** in one click. Double-click the tray icon to toggle Pause/Resume.
+### Visual Knobs & Layout
+- **Animation & FX:** `fps` (`15 | 30 | 60`), `speed` (`0.2..=3.0`), `acting_speed_boost` (`1.0..=5.0`, default `2.5`), `glow` (`0.0..=2.0`), `breathing`, `show_ticks`, `show_bar`, `rgb_cycle`, `action_flash` (shockwave ripple on `/act`), and `idle_dim` (`0.1..=1.0`, dims after >3s idle and snaps to full `opacity` when acting).
+- **Position & Sizing:** `position` (`top-right`, `top-left`, `top-center`, `bottom-right`, `bottom-left`, `bottom-center`), `margin_x` / `margin_y` (`0..=200` px), `scale` (`0.6`–`1.5`), `opacity` (`0.2`–`1.0`), plus named `presets` (`save_preset`, `load_preset`, `delete_preset`, `reset`).
+
+### Embedded Live HUD Studio (`GET /studio`) & Tray Menu
+- **Right-click the SkyEye system tray icon** and click **Open HUD Studio...** (opens `http://127.0.0.1:17777/studio#<bearer_token>` in your default browser), or switch **Style**, **Reactive Mode**, **Theme**, **Position**, **Scale**, **Opacity**, **Pause/Resume**, or **Quit** directly from the tray.
+- **Security:** `/act`, `/ui`, `/frame`, `/ocr`, `/launch`, `/stop`, and `/status` continue to block **any** `Origin` or `Sec-Fetch-Site` header (`403`). Exact `Origin: http://127.0.0.1:<port>` (`Sec-Fetch-Site: same-origin`) is permitted **only** on `GET/POST /overlay` and `POST /overlay/preview`, and still requires a valid constant-time Bearer token (`401`) with a 16 KiB body cap.
 
 ### `/overlay` HTTP Endpoints (Bearer Auth Required)
-- **`GET /overlay`** — Returns the current `config` along with supported `styles`, `themes`, `positions`, `scale_range`, and `opacity_range`.
-- **`POST /overlay`** — Live-updates any subset of `{ style, theme, accent, position, scale, opacity }` and saves to `ui.json` immediately:
-  ```powershell
-  $tok = (Get-Content "$env:LOCALAPPDATA\SkyEye\token" -Raw).Trim()
-  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:17777/overlay" `
-    -Headers @{ Authorization = "Bearer $tok" } -ContentType "application/json" `
-    -Body '{"style":"arc","theme":"crimson","position":"top-right","scale":1.1,"opacity":0.9}'
-  ```
+- **`GET /overlay`** — Returns `config` plus supported `styles`, `themes`, `reactive_presets`, `positions`, `fps_options`, and parameter ranges.
+- **`POST /overlay`** — Live-updates any subset of visual knobs, `state_colors`, or `save_preset`/`load_preset`/`delete_preset`/`reset` and saves atomically to `ui.json`.
+- **`POST /overlay/preview`** — Temporarily previews `{ "state": "idle|acting|speaking|paused|stopped", "duration_ms": 2000 }` on the live HUD.
 
 ## Architecture
 ### Native Rust Core (`skyeye-rs/`)
-- `src/main.rs` — Hardened `axum` HTTP/1.1 keep-alive server (`127.0.0.1:17777`), Bearer auth (`%LOCALAPPDATA%\SkyEye\token`), `/status`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/say`, `/overlay`, `/pause`, `/resume`, `/stop`.
+- `src/main.rs` — Hardened `axum` HTTP/1.1 keep-alive server (`127.0.0.1:17777`), Bearer auth (`%LOCALAPPDATA%\SkyEye\token`), `/status`, `/studio`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/say`, `/overlay`, `/overlay/preview`, `/pause`, `/resume`, `/stop`.
+- `src/studio.html` — Embedded zero-dependency dark-mode HUD Studio UI served at `/studio`.
 - `src/uia.rs` — Dedicated COM MTA worker owning `CUIAutomation8` with `CacheRequest` batching, generation-scoped refs (`g{gen}:{id}`), and `diff=1` delta mode.
 - `src/win32.rs` — DPI-aware window enumeration, UIPI elevation check, focus/close (with retry + Alt foreground-lock fallback), virtual-screen mouse clicks, and chunked `SendInput` Unicode typing/hotkeys + lossless Win11 Notepad `EM_REPLACESEL`.
-- `src/overlay.rs` — Click-through layered HUD engine (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`) with 5 styles, 6 themes + custom hex accent, scaling, opacity, and `%LOCALAPPDATA%\SkyEye\ui.json` persistence.
-- `src/tray.rs` — Lightweight native Win32 system tray icon & context menu (`Shell_NotifyIconW` + `CreatePopupMenu`).
+- `src/overlay.rs` — Click-through layered HUD engine (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`) with 8 styles, 6 themes, 5 reactive presets, per-state `#RRGGBB` overrides, shockwave flash, named presets, and `%LOCALAPPDATA%\SkyEye\ui.json` atomic persistence.
+- `src/tray.rs` — Lightweight native Win32 system tray icon & context menu (`Shell_NotifyIconW` + `CreatePopupMenu` + `ShellExecuteW` Studio launcher).
 - `src/esc.rs` — Double-`Esc` emergency pause listener.
 - `src/capture.rs` — Win32 `BitBlt` capture, luma thumbnail diffing, and pure-Rust JPEG encoding.
 - `src/ocr.rs` — Native Windows WinRT OCR (`windows::Media::Ocr`).

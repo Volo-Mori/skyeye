@@ -59,6 +59,7 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
 
     state.acting.store(true, Ordering::SeqCst);
     state.overlay.set_mode("acting");
+    state.overlay.trigger_flash();
     let t_batch = Instant::now();
     let mut executed = 0usize;
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());

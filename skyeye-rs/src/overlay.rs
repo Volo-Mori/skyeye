@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -26,6 +27,9 @@ use crate::win32;
 
 const BASE_W: i32 = 140;
 const BASE_H: i32 = 152; // extra room at bottom for 11-cell audio level LED bar
+const MAX_UI_JSON_BYTES: u64 = 64 * 1024;
+const MAX_PRESETS: usize = 24;
+const FLASH_DURATION_S: f32 = 0.55;
 
 pub const STATE_IDLE: u8 = 0; // watching
 pub const STATE_ACTING: u8 = 1;
@@ -33,35 +37,127 @@ pub const STATE_PAUSED: u8 = 2;
 pub const STATE_SPEAKING: u8 = 3;
 pub const STATE_STOPPED: u8 = 4;
 
-pub const STYLES: [&str; 5] = ["jarvis", "arc", "ring", "orb", "off"];
+pub const STYLES: [&str; 8] = [
+    "jarvis", "arc", "ring", "orb", "radar", "matrix", "waveform", "off",
+];
 pub const THEMES: [&str; 6] = ["cyber", "crimson", "amber", "emerald", "violet", "mono"];
-pub const POSITIONS: [&str; 4] = ["top-right", "top-left", "bottom-right", "bottom-left"];
+pub const REACTIVE_PRESETS: [&str; 5] = ["theme", "combat", "stealth", "overdrive", "rainbow"];
+pub const POSITIONS: [&str; 6] = [
+    "top-right",
+    "top-left",
+    "top-center",
+    "bottom-right",
+    "bottom-left",
+    "bottom-center",
+];
+pub const FPS_OPTIONS: [u32; 3] = [15, 30, 60];
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StateColors {
+    pub idle: Option<String>,
+    pub acting: Option<String>,
+    pub speaking: Option<String>,
+    pub paused: Option<String>,
+    pub stopped: Option<String>,
+}
+
+impl StateColors {
+    pub fn sanitize(&mut self) {
+        for slot in [
+            &mut self.idle,
+            &mut self.acting,
+            &mut self.speaking,
+            &mut self.paused,
+            &mut self.stopped,
+        ] {
+            if let Some(raw) = slot.take() {
+                if let Some(norm) = normalize_hex_color(&raw) {
+                    *slot = Some(norm);
+                }
+            }
+        }
+    }
+
+    fn for_mode(&self, mode: u8) -> Option<&str> {
+        match mode {
+            STATE_ACTING => self.acting.as_deref(),
+            STATE_SPEAKING => self.speaking.as_deref(),
+            STATE_PAUSED => self.paused.as_deref(),
+            STATE_STOPPED => self.stopped.as_deref(),
+            _ => self.idle.as_deref(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct StateColorsPatch {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub idle: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub acting: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub speaking: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub paused: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub stopped: Option<Option<String>>,
+}
+
+/// Visual profile stored inside `presets` (all knobs except `presets` itself).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct OverlayConfig {
+pub struct OverlayProfile {
     pub style: String,
     pub theme: String,
     pub accent: Option<String>,
+    pub reactive_preset: String,
+    pub state_colors: StateColors,
     pub position: String,
+    pub margin_x: i32,
+    pub margin_y: i32,
     pub scale: f32,
     pub opacity: f32,
+    pub idle_dim: f32,
+    pub fps: u32,
+    pub speed: f32,
+    pub acting_speed_boost: f32,
+    pub glow: f32,
+    pub breathing: bool,
+    pub show_ticks: bool,
+    pub show_bar: bool,
+    pub rgb_cycle: bool,
+    pub action_flash: bool,
 }
 
-impl Default for OverlayConfig {
+impl Default for OverlayProfile {
     fn default() -> Self {
         Self {
             style: "jarvis".to_string(),
             theme: "cyber".to_string(),
             accent: None,
+            reactive_preset: "theme".to_string(),
+            state_colors: StateColors::default(),
             position: "bottom-right".to_string(),
+            margin_x: 28,
+            margin_y: 56,
             scale: 1.0,
             opacity: 1.0,
+            idle_dim: 1.0,
+            fps: 30,
+            speed: 1.0,
+            acting_speed_boost: 2.5,
+            glow: 1.0,
+            breathing: true,
+            show_ticks: true,
+            show_bar: true,
+            rgb_cycle: false,
+            action_flash: true,
         }
     }
 }
 
-impl OverlayConfig {
+impl OverlayProfile {
     pub fn sanitize(&mut self) {
         self.style = self.style.trim().to_ascii_lowercase();
         if !STYLES.contains(&self.style.as_str()) {
@@ -71,10 +167,17 @@ impl OverlayConfig {
         if !THEMES.contains(&self.theme.as_str()) {
             self.theme = "cyber".to_string();
         }
+        self.reactive_preset = self.reactive_preset.trim().to_ascii_lowercase();
+        if !REACTIVE_PRESETS.contains(&self.reactive_preset.as_str()) {
+            self.reactive_preset = "theme".to_string();
+        }
         self.position = self.position.trim().to_ascii_lowercase();
         if !POSITIONS.contains(&self.position.as_str()) {
             self.position = "bottom-right".to_string();
         }
+        self.margin_x = self.margin_x.clamp(0, 200);
+        self.margin_y = self.margin_y.clamp(0, 200);
+
         if !self.scale.is_finite() {
             self.scale = 1.0;
         }
@@ -83,12 +186,132 @@ impl OverlayConfig {
             self.opacity = 1.0;
         }
         self.opacity = self.opacity.clamp(0.2, 1.0);
+        if !self.idle_dim.is_finite() {
+            self.idle_dim = 1.0;
+        }
+        self.idle_dim = self.idle_dim.clamp(0.1, 1.0);
+        if !FPS_OPTIONS.contains(&self.fps) {
+            self.fps = 30;
+        }
+        if !self.speed.is_finite() {
+            self.speed = 1.0;
+        }
+        self.speed = self.speed.clamp(0.2, 3.0);
+        if !self.acting_speed_boost.is_finite() {
+            self.acting_speed_boost = 2.5;
+        }
+        self.acting_speed_boost = self.acting_speed_boost.clamp(1.0, 5.0);
+        if !self.glow.is_finite() {
+            self.glow = 1.0;
+        }
+        self.glow = self.glow.clamp(0.0, 2.0);
 
         if let Some(raw) = self.accent.take() {
             if let Some(norm) = normalize_hex_color(&raw) {
                 self.accent = Some(norm);
             }
         }
+        self.state_colors.sanitize();
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub style: String,
+    pub theme: String,
+    pub accent: Option<String>,
+    pub reactive_preset: String,
+    pub state_colors: StateColors,
+    pub position: String,
+    pub margin_x: i32,
+    pub margin_y: i32,
+    pub scale: f32,
+    pub opacity: f32,
+    pub idle_dim: f32,
+    pub fps: u32,
+    pub speed: f32,
+    pub acting_speed_boost: f32,
+    pub glow: f32,
+    pub breathing: bool,
+    pub show_ticks: bool,
+    pub show_bar: bool,
+    pub rgb_cycle: bool,
+    pub action_flash: bool,
+    pub presets: BTreeMap<String, OverlayProfile>,
+}
+
+impl OverlayConfig {
+    pub fn from_defaults() -> Self {
+        let mut cfg = Self::default();
+        cfg.apply_profile(&OverlayProfile::default());
+        cfg
+    }
+
+    pub fn to_profile(&self) -> OverlayProfile {
+        OverlayProfile {
+            style: self.style.clone(),
+            theme: self.theme.clone(),
+            accent: self.accent.clone(),
+            reactive_preset: self.reactive_preset.clone(),
+            state_colors: self.state_colors.clone(),
+            position: self.position.clone(),
+            margin_x: self.margin_x,
+            margin_y: self.margin_y,
+            scale: self.scale,
+            opacity: self.opacity,
+            idle_dim: self.idle_dim,
+            fps: self.fps,
+            speed: self.speed,
+            acting_speed_boost: self.acting_speed_boost,
+            glow: self.glow,
+            breathing: self.breathing,
+            show_ticks: self.show_ticks,
+            show_bar: self.show_bar,
+            rgb_cycle: self.rgb_cycle,
+            action_flash: self.action_flash,
+        }
+    }
+
+    pub fn apply_profile(&mut self, p: &OverlayProfile) {
+        self.style = p.style.clone();
+        self.theme = p.theme.clone();
+        self.accent = p.accent.clone();
+        self.reactive_preset = p.reactive_preset.clone();
+        self.state_colors = p.state_colors.clone();
+        self.position = p.position.clone();
+        self.margin_x = p.margin_x;
+        self.margin_y = p.margin_y;
+        self.scale = p.scale;
+        self.opacity = p.opacity;
+        self.idle_dim = p.idle_dim;
+        self.fps = p.fps;
+        self.speed = p.speed;
+        self.acting_speed_boost = p.acting_speed_boost;
+        self.glow = p.glow;
+        self.breathing = p.breathing;
+        self.show_ticks = p.show_ticks;
+        self.show_bar = p.show_bar;
+        self.rgb_cycle = p.rgb_cycle;
+        self.action_flash = p.action_flash;
+    }
+
+    pub fn sanitize(&mut self) {
+        let mut p = self.to_profile();
+        p.sanitize();
+        self.apply_profile(&p);
+
+        let mut clean = BTreeMap::new();
+        for (name, mut prof) in std::mem::take(&mut self.presets) {
+            if clean.len() >= MAX_PRESETS {
+                break;
+            }
+            if let Some(norm_name) = sanitize_preset_name(&name) {
+                prof.sanitize();
+                clean.insert(norm_name, prof);
+            }
+        }
+        self.presets = clean;
     }
 }
 
@@ -98,9 +321,27 @@ pub struct OverlayPatch {
     pub theme: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub accent: Option<Option<String>>,
+    pub reactive_preset: Option<String>,
+    pub state_colors: Option<StateColorsPatch>,
     pub position: Option<String>,
+    pub margin_x: Option<i32>,
+    pub margin_y: Option<i32>,
     pub scale: Option<f32>,
     pub opacity: Option<f32>,
+    pub idle_dim: Option<f32>,
+    pub fps: Option<u32>,
+    pub speed: Option<f32>,
+    pub acting_speed_boost: Option<f32>,
+    pub glow: Option<f32>,
+    pub breathing: Option<bool>,
+    pub show_ticks: Option<bool>,
+    pub show_bar: Option<bool>,
+    pub rgb_cycle: Option<bool>,
+    pub action_flash: Option<bool>,
+    pub save_preset: Option<String>,
+    pub load_preset: Option<String>,
+    pub delete_preset: Option<String>,
+    pub reset: Option<bool>,
 }
 
 fn deserialize_double_option<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
@@ -108,6 +349,20 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Some(Option::<String>::deserialize(de)?))
+}
+
+fn sanitize_preset_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 pub fn normalize_hex_color(s: &str) -> Option<String> {
@@ -136,6 +391,27 @@ fn parse_hex_rgb(s: &str) -> Option<Rgb> {
     Some(Rgb(r, g, b))
 }
 
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Rgb {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    Rgb((r1 + m) * 255.0, (g1 + m) * 255.0, (b1 + m) * 255.0)
+}
+
 fn config_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -143,8 +419,6 @@ fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("SkyEye").join("ui.json")
 }
-
-const MAX_UI_JSON_BYTES: u64 = 64 * 1024;
 
 fn load_or_create_config() -> OverlayConfig {
     let path = config_path();
@@ -158,7 +432,7 @@ fn load_or_create_config() -> OverlayConfig {
             }
         }
     }
-    let cfg = OverlayConfig::default();
+    let cfg = OverlayConfig::from_defaults();
     save_config(&cfg);
     cfg
 }
@@ -176,12 +450,46 @@ fn save_config(cfg: &OverlayConfig) {
     }
 }
 
+pub fn parse_mode_name(mode: &str) -> Option<u8> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "idle" | "watching" => Some(STATE_IDLE),
+        "acting" => Some(STATE_ACTING),
+        "paused" => Some(STATE_PAUSED),
+        "speaking" => Some(STATE_SPEAKING),
+        "stopped" => Some(STATE_STOPPED),
+        _ => None,
+    }
+}
+
+fn apply_state_color_slot(slot: &mut Option<String>, val: Option<Option<String>>, name: &str) -> Result<(), String> {
+    if let Some(opt) = val {
+        match opt {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    *slot = None;
+                } else if let Some(norm) = normalize_hex_color(t) {
+                    *slot = Some(norm);
+                } else {
+                    return Err(format!("invalid state_colors.{name} '{raw}' (expected #RRGGBB)"));
+                }
+            }
+            None => *slot = None,
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct OverlayHandle {
     state: Arc<AtomicU8>,
     running: Arc<AtomicBool>,
     config: Arc<RwLock<OverlayConfig>>,
     cfg_gen: Arc<AtomicU64>,
+    flash_epoch: Arc<AtomicU64>,
+    preview_mode: Arc<AtomicU8>,
+    preview_until_ms: Arc<AtomicU64>,
+    origin_instant: Instant,
     persist: bool,
 }
 
@@ -193,6 +501,10 @@ impl OverlayHandle {
             running: Arc::new(AtomicBool::new(false)),
             config: Arc::new(RwLock::new(cfg)),
             cfg_gen: Arc::new(AtomicU64::new(1)),
+            flash_epoch: Arc::new(AtomicU64::new(0)),
+            preview_mode: Arc::new(AtomicU8::new(STATE_IDLE)),
+            preview_until_ms: Arc::new(AtomicU64::new(0)),
+            origin_instant: Instant::now(),
             persist: true,
         }
     }
@@ -203,49 +515,90 @@ impl OverlayHandle {
         let running = Arc::new(AtomicBool::new(true));
         let config = Arc::new(RwLock::new(cfg));
         let cfg_gen = Arc::new(AtomicU64::new(1));
+        let flash_epoch = Arc::new(AtomicU64::new(0));
+        let preview_mode = Arc::new(AtomicU8::new(STATE_IDLE));
+        let preview_until_ms = Arc::new(AtomicU64::new(0));
+        let origin_instant = Instant::now();
 
         let s = Arc::clone(&state);
         let r = Arc::clone(&running);
         let c = Arc::clone(&config);
         let g = Arc::clone(&cfg_gen);
+        let fl = Arc::clone(&flash_epoch);
+        let pm = Arc::clone(&preview_mode);
+        let pu = Arc::clone(&preview_until_ms);
         let _ = thread::Builder::new()
             .name("skyeye-overlay".to_string())
-            .spawn(move || overlay_thread(s, r, c, g));
+            .spawn(move || overlay_thread(s, r, c, g, fl, pm, pu, origin_instant));
 
         Self {
             state,
             running,
             config,
             cfg_gen,
+            flash_epoch,
+            preview_mode,
+            preview_until_ms,
+            origin_instant,
             persist: true,
         }
     }
 
     pub fn set_mode(&self, mode: &str) {
-        let v = match mode {
-            "acting" => STATE_ACTING,
-            "paused" => STATE_PAUSED,
-            "speaking" => STATE_SPEAKING,
-            "stopped" => STATE_STOPPED,
-            _ => STATE_IDLE,
-        };
+        let v = parse_mode_name(mode).unwrap_or(STATE_IDLE);
         self.state.store(v, Ordering::Relaxed);
+    }
+
+    pub fn trigger_flash(&self) {
+        self.flash_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn preview_state(&self, mode: &str, duration_ms: u64) -> Result<(), String> {
+        let Some(m) = parse_mode_name(mode) else {
+            return Err(format!(
+                "invalid preview state '{mode}' (expected idle, acting, speaking, paused, stopped)"
+            ));
+        };
+        let dur = duration_ms.clamp(200, 10_000);
+        let now_ms = self.origin_instant.elapsed().as_millis() as u64;
+        self.preview_mode.store(m, Ordering::Release);
+        self.preview_until_ms
+            .store(now_ms.saturating_add(dur), Ordering::Release);
+        if m == STATE_ACTING {
+            self.trigger_flash();
+        }
+        Ok(())
     }
 
     pub fn get_config(&self) -> OverlayConfig {
         self.config
             .read()
             .map(|c| c.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|_| OverlayConfig::from_defaults())
     }
 
     pub fn update_config(&self, patch: OverlayPatch) -> Result<OverlayConfig, String> {
         let mut next = self.get_config();
 
+        if patch.reset == Some(true) {
+            next.apply_profile(&OverlayProfile::default());
+        }
+
+        if let Some(name) = patch.load_preset {
+            let key = name.trim();
+            let Some(prof) = next.presets.get(key).cloned() else {
+                return Err(format!("preset '{key}' not found"));
+            };
+            next.apply_profile(&prof);
+        }
+
         if let Some(style) = patch.style {
             let s = style.trim().to_ascii_lowercase();
             if !STYLES.contains(&s.as_str()) {
-                return Err(format!("invalid style '{style}' (expected one of: {})", STYLES.join(", ")));
+                return Err(format!(
+                    "invalid style '{style}' (expected one of: {})",
+                    STYLES.join(", ")
+                ));
             }
             next.style = s;
         }
@@ -254,10 +607,24 @@ impl OverlayHandle {
         if let Some(theme) = patch.theme {
             let t = theme.trim().to_ascii_lowercase();
             if !THEMES.contains(&t.as_str()) {
-                return Err(format!("invalid theme '{theme}' (expected one of: {})", THEMES.join(", ")));
+                return Err(format!(
+                    "invalid theme '{theme}' (expected one of: {})",
+                    THEMES.join(", ")
+                ));
             }
             next.theme = t;
             theme_changed = true;
+        }
+
+        if let Some(rp) = patch.reactive_preset {
+            let r = rp.trim().to_ascii_lowercase();
+            if !REACTIVE_PRESETS.contains(&r.as_str()) {
+                return Err(format!(
+                    "invalid reactive_preset '{rp}' (expected one of: {})",
+                    REACTIVE_PRESETS.join(", ")
+                ));
+            }
+            next.reactive_preset = r;
         }
 
         match patch.accent {
@@ -275,11 +642,18 @@ impl OverlayHandle {
                 next.accent = None;
             }
             None => {
-                // Switching to a preset theme clears any prior custom hex accent unless accent is supplied too.
                 if theme_changed {
                     next.accent = None;
                 }
             }
+        }
+
+        if let Some(sc) = patch.state_colors {
+            apply_state_color_slot(&mut next.state_colors.idle, sc.idle, "idle")?;
+            apply_state_color_slot(&mut next.state_colors.acting, sc.acting, "acting")?;
+            apply_state_color_slot(&mut next.state_colors.speaking, sc.speaking, "speaking")?;
+            apply_state_color_slot(&mut next.state_colors.paused, sc.paused, "paused")?;
+            apply_state_color_slot(&mut next.state_colors.stopped, sc.stopped, "stopped")?;
         }
 
         if let Some(pos) = patch.position {
@@ -293,18 +667,82 @@ impl OverlayHandle {
             next.position = p;
         }
 
+        if let Some(mx) = patch.margin_x {
+            next.margin_x = mx.clamp(0, 200);
+        }
+        if let Some(my) = patch.margin_y {
+            next.margin_y = my.clamp(0, 200);
+        }
         if let Some(scale) = patch.scale {
             if !scale.is_finite() {
                 return Err("invalid scale (must be finite number in 0.6..=1.5)".to_string());
             }
             next.scale = scale.clamp(0.6, 1.5);
         }
-
         if let Some(opacity) = patch.opacity {
             if !opacity.is_finite() {
                 return Err("invalid opacity (must be finite number in 0.2..=1.0)".to_string());
             }
             next.opacity = opacity.clamp(0.2, 1.0);
+        }
+        if let Some(idle_dim) = patch.idle_dim {
+            if !idle_dim.is_finite() {
+                return Err("invalid idle_dim (must be finite number in 0.1..=1.0)".to_string());
+            }
+            next.idle_dim = idle_dim.clamp(0.1, 1.0);
+        }
+        if let Some(fps) = patch.fps {
+            if !FPS_OPTIONS.contains(&fps) {
+                return Err("invalid fps (expected 15, 30, or 60)".to_string());
+            }
+            next.fps = fps;
+        }
+        if let Some(speed) = patch.speed {
+            if !speed.is_finite() {
+                return Err("invalid speed (must be finite number in 0.2..=3.0)".to_string());
+            }
+            next.speed = speed.clamp(0.2, 3.0);
+        }
+        if let Some(boost) = patch.acting_speed_boost {
+            if !boost.is_finite() {
+                return Err("invalid acting_speed_boost (must be finite in 1.0..=5.0)".to_string());
+            }
+            next.acting_speed_boost = boost.clamp(1.0, 5.0);
+        }
+        if let Some(glow) = patch.glow {
+            if !glow.is_finite() {
+                return Err("invalid glow (must be finite number in 0.0..=2.0)".to_string());
+            }
+            next.glow = glow.clamp(0.0, 2.0);
+        }
+        if let Some(v) = patch.breathing {
+            next.breathing = v;
+        }
+        if let Some(v) = patch.show_ticks {
+            next.show_ticks = v;
+        }
+        if let Some(v) = patch.show_bar {
+            next.show_bar = v;
+        }
+        if let Some(v) = patch.rgb_cycle {
+            next.rgb_cycle = v;
+        }
+        if let Some(v) = patch.action_flash {
+            next.action_flash = v;
+        }
+
+        if let Some(del_name) = patch.delete_preset {
+            next.presets.remove(del_name.trim());
+        }
+        if let Some(save_name) = patch.save_preset {
+            let Some(clean_name) = sanitize_preset_name(&save_name) else {
+                return Err("invalid preset name (1-32 chars: letters, digits, space, -, _)".to_string());
+            };
+            if !next.presets.contains_key(&clean_name) && next.presets.len() >= MAX_PRESETS {
+                return Err(format!("maximum {MAX_PRESETS} saved presets reached"));
+            }
+            let prof = next.to_profile();
+            next.presets.insert(clean_name, prof);
         }
 
         if let Ok(mut guard) = self.config.write() {
@@ -348,13 +786,19 @@ fn scale_rgb(c: Rgb, factor: f32) -> Rgb {
     )
 }
 
-fn state_speed(mode: u8) -> f32 {
-    match mode {
-        STATE_ACTING => 1.65,
-        STATE_SPEAKING => 1.95,
-        STATE_PAUSED => 0.55,
-        STATE_STOPPED => 0.35,
-        _ => 0.85,
+fn derive_palette_from_color(hex_c: Rgb, mode: u8, speed: f32) -> Palette {
+    let dim = scale_rgb(hex_c, 0.28);
+    let mid = match mode {
+        STATE_SPEAKING => lerp_rgb(hex_c, Rgb(255.0, 255.0, 255.0), 0.24),
+        STATE_PAUSED | STATE_STOPPED => scale_rgb(hex_c, 0.72),
+        _ => hex_c,
+    };
+    let core = lerp_rgb(hex_c, Rgb(255.0, 255.0, 255.0), 0.82);
+    Palette {
+        dim,
+        mid,
+        core,
+        speed,
     }
 }
 
@@ -371,6 +815,10 @@ struct Canvas<'a> {
     w: i32,
     h: i32,
     scale: f32,
+    glow: f32,
+    breathing: bool,
+    show_ticks: bool,
+    show_bar: bool,
 }
 
 impl<'a> Canvas<'a> {
@@ -378,45 +826,116 @@ impl<'a> Canvas<'a> {
     fn blend(&mut self, x: i32, y: i32, rgb: Rgb, a: f32) {
         blend_px(self.buf, self.w, self.h, x, y, rgb, a);
     }
+
+    #[inline]
+    fn pulse(&self, t: f32, freq: f32, amp: f32) -> f32 {
+        if self.breathing {
+            (1.0 - amp) + amp * (t * freq).sin()
+        } else {
+            1.0
+        }
+    }
 }
 
-fn theme_palette(theme: &str, accent: Option<Rgb>, mode: u8) -> Palette {
-    let speed = state_speed(mode);
+fn effective_speed(cfg: &OverlayConfig, mode: u8) -> f32 {
+    let base = match mode {
+        STATE_ACTING => 0.85 * cfg.acting_speed_boost,
+        STATE_SPEAKING => 1.95,
+        STATE_PAUSED => 0.55,
+        STATE_STOPPED => 0.35,
+        _ => 0.85,
+    };
+    (base * cfg.speed).clamp(0.15, 12.0)
+}
 
+fn reactive_preset_palette(preset: &str, mode: u8, speed: f32) -> Option<Palette> {
+    let c = match preset {
+        "combat" => match mode {
+            STATE_ACTING => Rgb(255.0, 36.0, 66.0),     // #FF2442 crimson red
+            STATE_SPEAKING => Rgb(251.0, 191.0, 36.0),  // gold
+            STATE_PAUSED => Rgb(245.0, 158.0, 11.0),    // amber
+            STATE_STOPPED => Rgb(185.0, 28.0, 28.0),    // dark red
+            _ => Rgb(0.0, 168.0, 255.0),                // #00A8FF calm electric blue
+        },
+        "stealth" => match mode {
+            STATE_ACTING => Rgb(0.0, 240.0, 255.0),     // #00F0FF bright cyan
+            STATE_SPEAKING => Rgb(186.0, 230.0, 253.0), // crisp ice
+            STATE_PAUSED => Rgb(148.0, 163.0, 184.0),   // slate
+            STATE_STOPPED => Rgb(239.0, 68.0, 68.0),
+            _ => Rgb(136.0, 153.0, 170.0),              // #8899AA dim silver
+        },
+        "overdrive" => match mode {
+            STATE_ACTING => Rgb(255.0, 0.0, 170.0),     // #FF00AA plasma magenta
+            STATE_SPEAKING => Rgb(255.0, 230.0, 0.0),   // #FFE600 electric gold
+            STATE_PAUSED => Rgb(245.0, 158.0, 11.0),
+            STATE_STOPPED => Rgb(239.0, 68.0, 68.0),
+            _ => Rgb(0.0, 255.0, 136.0),                // #00FF88 emerald
+        },
+        _ => return None,
+    };
+    Some(derive_palette_from_color(c, mode, speed))
+}
+
+fn resolve_palette(cfg: &OverlayConfig, mode: u8, t: f32) -> Palette {
+    let speed = effective_speed(cfg, mode);
+
+    if cfg.rgb_cycle || cfg.reactive_preset == "rainbow" {
+        let hue = (t * 0.22 * speed.max(0.4) + (mode as f32) * 0.14).rem_euclid(1.0);
+        let mid = hsv_to_rgb(hue, 0.88, 0.96);
+        let dim = hsv_to_rgb(hue, 0.85, 0.28);
+        let core = lerp_rgb(mid, Rgb(255.0, 255.0, 255.0), 0.82);
+        return Palette {
+            dim,
+            mid,
+            core,
+            speed,
+        };
+    }
+
+    if let Some(hex_str) = cfg.state_colors.for_mode(mode) {
+        if let Some(rgb) = parse_hex_rgb(hex_str) {
+            return derive_palette_from_color(rgb, mode, speed);
+        }
+    }
+
+    if cfg.reactive_preset != "theme" {
+        if let Some(p) = reactive_preset_palette(&cfg.reactive_preset, mode, speed) {
+            return p;
+        }
+    }
+
+    let accent = cfg.accent.as_deref().and_then(parse_hex_rgb);
+    theme_palette(&cfg.theme, accent, mode, speed)
+}
+
+fn theme_palette(theme: &str, accent: Option<Rgb>, mode: u8, speed: f32) -> Palette {
     if mode == STATE_PAUSED && theme != "amber" {
         return Palette {
-            dim: Rgb(74.0, 50.0, 10.0),    // #4A320A
-            mid: Rgb(245.0, 158.0, 11.0),  // #F59E0B
-            core: Rgb(254.0, 243.0, 199.0), // #FEF3C7
+            dim: Rgb(74.0, 50.0, 10.0),
+            mid: Rgb(245.0, 158.0, 11.0),
+            core: Rgb(254.0, 243.0, 199.0),
             speed,
         };
     }
     if mode == STATE_STOPPED && theme != "crimson" {
         return Palette {
-            dim: Rgb(79.0, 22.0, 30.0),    // #4F161E
-            mid: Rgb(239.0, 68.0, 68.0),   // #EF4444
-            core: Rgb(254.0, 226.0, 226.0), // #FEE2E2
+            dim: Rgb(79.0, 22.0, 30.0),
+            mid: Rgb(239.0, 68.0, 68.0),
+            core: Rgb(254.0, 226.0, 226.0),
             speed,
         };
     }
 
     if let Some(hex_c) = accent {
-        let dim = scale_rgb(hex_c, 0.28);
-        let mid = match mode {
-            STATE_SPEAKING => lerp_rgb(hex_c, Rgb(255.0, 255.0, 255.0), 0.24),
-            STATE_PAUSED | STATE_STOPPED => scale_rgb(hex_c, 0.65),
-            _ => hex_c,
-        };
-        let core = lerp_rgb(hex_c, Rgb(255.0, 255.0, 255.0), 0.82);
-        return Palette { dim, mid, core, speed };
+        return derive_palette_from_color(hex_c, mode, speed);
     }
 
     let (dim, mid, core) = match theme {
         "crimson" => match mode {
             STATE_ACTING => (
                 Rgb(94.0, 20.0, 16.0),
-                Rgb(244.0, 63.0, 94.0),   // crimson
-                Rgb(254.0, 240.0, 138.0), // gold core
+                Rgb(244.0, 63.0, 94.0),
+                Rgb(254.0, 240.0, 138.0),
             ),
             STATE_SPEAKING => (
                 Rgb(107.0, 29.0, 20.0),
@@ -431,7 +950,7 @@ fn theme_palette(theme: &str, accent: Option<Rgb>, mode: u8) -> Palette {
             _ => (
                 Rgb(74.0, 14.0, 23.0),
                 Rgb(225.0, 29.0, 72.0),
-                Rgb(253.0, 224.0, 71.0), // red + gold
+                Rgb(253.0, 224.0, 71.0),
             ),
         },
         "amber" => match mode {
@@ -488,7 +1007,6 @@ fn theme_palette(theme: &str, accent: Option<Rgb>, mode: u8) -> Palette {
             ),
         },
         _ => match mode {
-            // cyber (default teal/cyan/mint)
             STATE_ACTING => (
                 Rgb(9.0, 65.0, 79.0),
                 Rgb(34.0, 211.0, 238.0),
@@ -506,7 +1024,12 @@ fn theme_palette(theme: &str, accent: Option<Rgb>, mode: u8) -> Palette {
             ),
         },
     };
-    Palette { dim, mid, core, speed }
+    Palette {
+        dim,
+        mid,
+        core,
+        speed,
+    }
 }
 
 /// Premultiplied alpha-over blend onto BGRA buffer
@@ -549,6 +1072,9 @@ fn angle_diff(a: f32, b: f32) -> f32 {
 }
 
 fn draw_activity_bar(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
+    if !c.show_bar {
+        return;
+    }
     let n_bar = 11i32;
     let bar_w = n_bar * 8 - 3;
     let start_bx = (BASE_W - bar_w) as f32 * 0.5;
@@ -580,11 +1106,36 @@ fn draw_activity_bar(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     }
 }
 
-/// Style 1: `jarvis` — 140×152 concentric counter-rotating HUD rings + 17×17 LED dot-matrix sphere + activity bar
+fn draw_shockwave(c: &mut Canvas<'_>, cy_logical: f32, flash_age: f32, pal: Palette) {
+    if !(0.0..FLASH_DURATION_S).contains(&flash_age) {
+        return;
+    }
+    let p = (flash_age / FLASH_DURATION_S).clamp(0.0, 1.0);
+    let ring_r = 12.0 + p * 52.0;
+    let fade = (1.0 - p).powi(2) * 0.95;
+    let cx = (BASE_W as f32) * 0.5;
+
+    for y in 0..c.h {
+        let ly = (y as f32 + 0.5) / c.scale;
+        for x in 0..c.w {
+            let lx = (x as f32 + 0.5) / c.scale;
+            let dx = lx - cx;
+            let dy = ly - cy_logical;
+            let r = (dx * dx + dy * dy).sqrt();
+            let d = (r - ring_r).abs();
+            if d < 3.2 {
+                let aa = (1.0 - d / 3.2).clamp(0.0, 1.0);
+                c.blend(x, y, pal.core, aa * fade);
+            }
+        }
+    }
+}
+
+/// Style 1: `jarvis`
 fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     let cx = (BASE_W as f32) * 0.5;
     let cy = 68.0f32;
-    let pulse = 0.88 + 0.12 * (t * pal.speed * 2.2).sin();
+    let pulse = c.pulse(t, pal.speed * 2.2, 0.12);
 
     let outer_rot = t * pal.speed * 0.72;
     let inner_rot = -t * pal.speed * 1.15;
@@ -609,9 +1160,9 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
                 c.blend(x, y, glass_bg, edge_fade * 0.28);
             }
 
-            if r < 46.0 {
+            if r < 46.0 && c.glow > 0.01 {
                 let k = 1.0 - r / 46.0;
-                c.blend(x, y, pal.mid, k * k * 0.22 * pulse);
+                c.blend(x, y, pal.mid, k * k * 0.22 * pulse * c.glow);
             }
 
             let d_outer = (r - 60.0).abs();
@@ -636,7 +1187,7 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
                 }
             }
 
-            if (47.0..=50.0).contains(&r) {
+            if c.show_ticks && (47.0..=50.0).contains(&r) {
                 let rel = (theta - tick_rot).rem_euclid(TAU);
                 let step = TAU / 24.0;
                 let nearest = ((rel / step).round() * step) % TAU;
@@ -661,7 +1212,6 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
         }
     }
 
-    // 17×17 LED dot-matrix sphere
     let grid_n = 17i32;
     let center_i = (grid_n - 1) as f32 * 0.5;
     let cell = 4.6f32;
@@ -711,11 +1261,11 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     draw_activity_bar(c, mode, t, pal);
 }
 
-/// Style 2: `arc` — Sleek Iron Man / arc-reactor inspired segmented energy core with radial ticks and smooth glow
+/// Style 2: `arc`
 fn render_arc_reactor(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     let cx = (BASE_W as f32) * 0.5;
     let cy = 68.0f32;
-    let pulse = 0.86 + 0.14 * (t * pal.speed * 2.6).sin();
+    let pulse = c.pulse(t, pal.speed * 2.6, 0.14);
     let coil_rot = t * pal.speed * 0.38;
     let reticle_rot = -t * pal.speed * 0.65;
     let glass_bg = scale_rgb(pal.dim, 0.34);
@@ -767,7 +1317,7 @@ fn render_arc_reactor(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
                 }
             }
 
-            if (31.5..=35.5).contains(&r) {
+            if c.show_ticks && (31.5..=35.5).contains(&r) {
                 let rel = (theta - reticle_rot).rem_euclid(TAU);
                 let step = TAU / 30.0;
                 let nearest = ((rel / step).round() * step) % TAU;
@@ -788,7 +1338,7 @@ fn render_arc_reactor(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
             if r < 24.5 {
                 let k = (1.0 - r / 24.5).clamp(0.0, 1.0);
                 let core_glow = lerp_rgb(pal.mid, pal.core, k.powf(0.65));
-                let a = (k * k * 0.95 + k * 0.25) * pulse;
+                let a = (k * k * 0.95 * c.glow.max(0.4) + k * 0.25) * pulse;
                 c.blend(x, y, core_glow, a);
             }
         }
@@ -797,11 +1347,15 @@ fn render_arc_reactor(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     draw_activity_bar(c, mode, t, pal);
 }
 
-/// Style 3: `ring` — Minimal ultra-thin neon halo ring that pulses/spins with state
+/// Style 3: `ring`
 fn render_neon_ring(c: &mut Canvas<'_>, t: f32, pal: Palette) {
     let cx = (BASE_W as f32) * 0.5;
     let cy = 76.0f32;
-    let breath = 1.0 + 0.035 * (t * pal.speed * 2.4).sin();
+    let breath = if c.breathing {
+        1.0 + 0.035 * (t * pal.speed * 2.4).sin()
+    } else {
+        1.0
+    };
     let r_main = 46.0 * breath;
     let r_echo = 37.5 * (2.0 - breath);
     let comet_ang = t * pal.speed * 2.4;
@@ -813,15 +1367,15 @@ fn render_neon_ring(c: &mut Canvas<'_>, t: f32, pal: Palette) {
             let dx = lx - cx;
             let dy = ly - cy;
             let r = (dx * dx + dy * dy).sqrt();
-            if r > 62.0 {
+            if r > 64.0 {
                 continue;
             }
             let theta = dy.atan2(dx);
 
             let d_main = (r - r_main).abs();
-            if d_main < 11.0 {
+            if d_main < 11.0 && c.glow > 0.01 {
                 let halo = (1.0 - d_main / 11.0).powi(3);
-                c.blend(x, y, pal.dim, halo * 0.45);
+                c.blend(x, y, pal.dim, halo * 0.45 * c.glow);
             }
 
             if d_main < 1.9 {
@@ -839,19 +1393,32 @@ fn render_neon_ring(c: &mut Canvas<'_>, t: f32, pal: Palette) {
             let d_echo = (r - r_echo).abs();
             if d_echo < 1.15 {
                 let aa = (1.0 - d_echo / 1.15).clamp(0.0, 1.0);
-                let echo_pulse = 0.25 + 0.20 * (t * pal.speed * 2.4 + 1.1).sin();
+                let echo_pulse = if c.breathing {
+                    0.25 + 0.20 * (t * pal.speed * 2.4 + 1.1).sin()
+                } else {
+                    0.35
+                };
                 c.blend(x, y, pal.mid, aa * echo_pulse);
             }
         }
     }
 }
 
-/// Style 4: `orb` — Compact floating plasma orb
+/// Style 4: `orb`
 fn render_plasma_orb(c: &mut Canvas<'_>, t: f32, pal: Palette) {
     let cx = (BASE_W as f32) * 0.5;
-    let bob = (t * pal.speed * 2.0).sin() * 2.6;
+    let bob = if c.breathing {
+        (t * pal.speed * 2.0).sin() * 2.6
+    } else {
+        0.0
+    };
     let cy = 76.0f32 + bob;
-    let orb_r = 32.0 + 1.4 * (t * pal.speed * 2.9).sin();
+    let orb_r = 32.0
+        + if c.breathing {
+            1.4 * (t * pal.speed * 2.9).sin()
+        } else {
+            0.0
+        };
 
     for y in 0..c.h {
         let ly = (y as f32 + 0.5) / c.scale;
@@ -865,8 +1432,10 @@ fn render_plasma_orb(c: &mut Canvas<'_>, t: f32, pal: Palette) {
             }
 
             if r > orb_r {
-                let k = (1.0 - (r - orb_r) / 18.0).clamp(0.0, 1.0);
-                c.blend(x, y, pal.mid, k * k * 0.36);
+                if c.glow > 0.01 {
+                    let k = (1.0 - (r - orb_r) / 18.0).clamp(0.0, 1.0);
+                    c.blend(x, y, pal.mid, k * k * 0.36 * c.glow);
+                }
                 continue;
             }
 
@@ -893,6 +1462,299 @@ fn render_plasma_orb(c: &mut Canvas<'_>, t: f32, pal: Palette) {
     }
 }
 
+/// Style 5: `radar` — Sweeping sonar beam + range rings + activity blips
+fn render_radar_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
+    let cx = (BASE_W as f32) * 0.5;
+    let cy = 68.0f32;
+    let sweep_ang = t * pal.speed * 1.85;
+    let glass_bg = scale_rgb(pal.dim, 0.38);
+
+    const BLIPS: [(f32, f32, f32); 4] = [
+        (24.0, 0.9, 1.0),
+        (42.0, 2.6, 1.3),
+        (33.0, 4.4, 0.8),
+        (49.0, 5.5, 1.1),
+    ];
+
+    let max_y = ((136.0 * c.scale).ceil() as i32).min(c.h);
+    for y in 0..max_y {
+        let ly = (y as f32 + 0.5) / c.scale;
+        for x in 0..c.w {
+            let lx = (x as f32 + 0.5) / c.scale;
+            let dx = lx - cx;
+            let dy = ly - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r > 64.0 {
+                continue;
+            }
+            let theta = dy.atan2(dx);
+
+            if r < 61.0 {
+                let edge = ((61.0 - r) / 8.0).clamp(0.0, 1.0);
+                c.blend(x, y, glass_bg, edge * 0.46);
+            }
+
+            // Sweeping phosphor wedge
+            if r < 57.0 {
+                let behind = (sweep_ang - theta).rem_euclid(TAU);
+                if behind < 1.35 {
+                    let wake = (1.0 - behind / 1.35).powf(2.2);
+                    let beam_edge = if behind < 0.05 { 1.0 } else { 0.45 * c.glow.max(0.3) };
+                    c.blend(
+                        x,
+                        y,
+                        if behind < 0.06 { pal.core } else { pal.mid },
+                        wake * beam_edge * 0.65,
+                    );
+                }
+            }
+
+            // Concentric range rings
+            for rr in [20.0f32, 39.0, 57.5] {
+                let d_r = (r - rr).abs();
+                if d_r < 1.15 {
+                    let aa = (1.0 - d_r / 1.15).clamp(0.0, 1.0);
+                    c.blend(x, y, pal.mid, aa * if rr > 50.0 { 0.78 } else { 0.36 });
+                }
+            }
+
+            // Crosshair lines
+            if r < 56.0 && (dx.abs() < 0.7 || dy.abs() < 0.7) {
+                c.blend(x, y, pal.dim, 0.55);
+            }
+
+            // Compass ticks
+            if c.show_ticks && (58.0..=61.5).contains(&r) {
+                let step = TAU / 24.0;
+                let nearest = ((theta.rem_euclid(TAU) / step).round() * step) % TAU;
+                let d_ang = angle_diff(theta, nearest).abs() * r;
+                if d_ang < 0.85 {
+                    let aa = (1.0 - d_ang / 0.85).clamp(0.0, 1.0);
+                    c.blend(x, y, pal.core, aa * 0.65);
+                }
+            }
+        }
+    }
+
+    // Target blips that flare when swept
+    let active_blips = match mode {
+        STATE_ACTING | STATE_SPEAKING => 4,
+        _ => 2,
+    };
+    for &(br, ba, drift) in &BLIPS[..active_blips] {
+        let ang = ba + (t * 0.25 * drift).sin() * 0.15;
+        let bx = cx + br * ang.cos();
+        let by = cy + br * ang.sin();
+        let behind = (sweep_ang - ang).rem_euclid(TAU);
+        let flare = (1.0 - (behind / TAU)).powf(2.4);
+        let blip_r = (2.6 + 1.8 * flare) * c.scale;
+        let span = blip_r.ceil() as i32;
+        let px_c = bx * c.scale;
+        let py_c = by * c.scale;
+        let ix = px_c.round() as i32;
+        let iy = py_c.round() as i32;
+        let col = lerp_rgb(pal.mid, pal.core, flare);
+        for dy in -span..=span {
+            for dx in -span..=span {
+                let fx = (ix + dx) as f32 + 0.5 - px_c;
+                let fy = (iy + dy) as f32 + 0.5 - py_c;
+                let d = (fx * fx + fy * fy).sqrt();
+                if d < blip_r {
+                    let aa = (1.0 - d / blip_r).clamp(0.0, 1.0);
+                    c.blend(ix + dx, iy + dy, col, aa * (0.25 + 0.75 * flare));
+                }
+            }
+        }
+    }
+
+    draw_activity_bar(c, mode, t, pal);
+}
+
+/// Style 6: `matrix` — Circular digital-rain LED core
+fn render_matrix_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
+    let cx = (BASE_W as f32) * 0.5;
+    let cy = 68.0f32;
+    let glass_bg = scale_rgb(pal.dim, 0.36);
+
+    let max_y = ((136.0 * c.scale).ceil() as i32).min(c.h);
+    for y in 0..max_y {
+        let ly = (y as f32 + 0.5) / c.scale;
+        for x in 0..c.w {
+            let lx = (x as f32 + 0.5) / c.scale;
+            let dx = lx - cx;
+            let dy = ly - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r > 64.0 {
+                continue;
+            }
+            if r < 60.0 {
+                let edge = ((60.0 - r) / 10.0).clamp(0.0, 1.0);
+                c.blend(x, y, glass_bg, edge * 0.45);
+            }
+            let d_rim = (r - 58.0).abs();
+            if d_rim < 1.5 {
+                let aa = (1.0 - d_rim / 1.5).clamp(0.0, 1.0);
+                c.blend(x, y, pal.mid, aa * 0.72);
+            }
+            if c.show_ticks && (52.5..=55.0).contains(&r) {
+                let theta = dy.atan2(dx);
+                let step = TAU / 20.0;
+                let nearest = ((theta.rem_euclid(TAU) / step).round() * step) % TAU;
+                if angle_diff(theta, nearest).abs() * r < 0.8 {
+                    c.blend(x, y, pal.core, 0.45);
+                }
+            }
+        }
+    }
+
+    // 13×13 digital-rain LED matrix
+    let grid = 13i32;
+    let half = (grid - 1) as f32 * 0.5;
+    let step = 6.2f32;
+    let origin_x = cx - half * step;
+    let origin_y = cy - half * step;
+    let cell_r = 2.0 * c.scale;
+    let span = cell_r.ceil() as i32;
+
+    for gx in 0..grid {
+        let col_hash = ((gx * 73 + 19) % 17) as f32;
+        let col_speed = pal.speed * (3.6 + (col_hash / 17.0) * 3.8);
+        let phase = (col_hash * 0.71) % 13.0;
+        let head = (t * col_speed + phase).rem_euclid(grid as f32 + 4.0);
+
+        for gy in 0..grid {
+            let dgx = gx as f32 - half;
+            let dgy = gy as f32 - half;
+            if (dgx * dgx + dgy * dgy).sqrt() > 6.35 {
+                continue;
+            }
+            let trail = (head - gy as f32).rem_euclid(grid as f32 + 4.0);
+            let intensity = if trail < 0.9 {
+                1.0
+            } else if trail < 5.5 {
+                (1.0 - trail / 5.5).powf(1.4) * 0.82
+            } else {
+                0.10
+            };
+            let flicker = 0.82 + 0.18 * ((t * 9.0 + gx as f32 * 3.1 + gy as f32 * 1.7).sin());
+            let e = (intensity * flicker).clamp(0.08, 1.0);
+            let col = if e > 0.78 {
+                lerp_rgb(pal.mid, pal.core, (e - 0.78) / 0.22)
+            } else {
+                lerp_rgb(pal.dim, pal.mid, e / 0.78)
+            };
+
+            let px_c = (origin_x + gx as f32 * step) * c.scale;
+            let py_c = (origin_y + gy as f32 * step) * c.scale;
+            let ix = px_c.round() as i32;
+            let iy = py_c.round() as i32;
+            for dy in -span..=span {
+                for dx in -span..=span {
+                    if (ix + dx - px_c.round() as i32).abs() <= span
+                        && (iy + dy - py_c.round() as i32).abs() <= span
+                    {
+                        let fx = (ix + dx) as f32 + 0.5 - px_c;
+                        let fy = (iy + dy) as f32 + 0.5 - py_c;
+                        if fx.abs() < cell_r && fy.abs() < cell_r {
+                            c.blend(ix + dx, iy + dy, col, 0.22 + 0.76 * e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    draw_activity_bar(c, mode, t, pal);
+}
+
+/// Style 7: `waveform` — Horizontal sci-fi oscilloscope + EQ spectrum bars
+fn render_waveform_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
+    let cx = (BASE_W as f32) * 0.5;
+    let cy = 72.0f32;
+    let glass_bg = scale_rgb(pal.dim, 0.36);
+
+    // Rounded HUD pill backdrop (128x74 around cy=72)
+    let half_w = 58.0f32;
+    let half_h = 30.0f32;
+    let corner_r = 14.0f32;
+
+    for y in 0..c.h {
+        let ly = (y as f32 + 0.5) / c.scale;
+        for x in 0..c.w {
+            let lx = (x as f32 + 0.5) / c.scale;
+            let qx = (lx - cx).abs() - (half_w - corner_r);
+            let qy = (ly - cy).abs() - (half_h - corner_r);
+            let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - corner_r;
+            if sdf < 2.0 {
+                if sdf < 0.0 {
+                    c.blend(x, y, glass_bg, 0.56);
+                }
+                let rim = (1.0 - sdf.abs() / 1.6).clamp(0.0, 1.0);
+                if rim > 0.0 {
+                    c.blend(x, y, pal.mid, rim * 0.72);
+                }
+            }
+        }
+    }
+
+    // 19 equalizer bars inside the pill
+    let n_bars = 19i32;
+    let bar_spacing = 5.4f32;
+    let start_x = cx - ((n_bars - 1) as f32 * bar_spacing) * 0.5;
+    let amp_mul = match mode {
+        STATE_ACTING | STATE_SPEAKING => 22.0,
+        STATE_PAUSED | STATE_STOPPED => 5.0,
+        _ => 10.5,
+    };
+
+    for i in 0..n_bars {
+        let bx = start_x + i as f32 * bar_spacing;
+        let norm_x = ((i as f32) / (n_bars - 1) as f32 - 0.5).abs() * 2.0;
+        let env = 1.0 - norm_x * 0.55;
+        let w = (0.35 + 0.65 * (t * pal.speed * 5.2 + i as f32 * 0.65).sin().abs()) * env;
+        let h_half = (2.5 + w * amp_mul).min(24.0);
+        let col = lerp_rgb(pal.dim, if w > 0.68 { pal.core } else { pal.mid }, w);
+
+        let x0 = ((bx - 1.5) * c.scale).floor() as i32;
+        let x1 = ((bx + 1.5) * c.scale).ceil() as i32;
+        let y0 = ((cy - h_half) * c.scale).floor() as i32;
+        let y1 = ((cy + h_half) * c.scale).ceil() as i32;
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                c.blend(xx, yy, col, 0.35 + 0.60 * w);
+            }
+        }
+    }
+
+    // Overlaid glowing oscilloscope trace
+    let x_min = ((cx - 52.0) * c.scale).floor() as i32;
+    let x_max = ((cx + 52.0) * c.scale).ceil() as i32;
+    let trace_amp = match mode {
+        STATE_ACTING | STATE_SPEAKING => 17.0,
+        STATE_PAUSED | STATE_STOPPED => 2.5,
+        _ => 7.5,
+    };
+    for x in x_min..=x_max {
+        let lx = (x as f32 + 0.5) / c.scale;
+        let u = (lx - cx) / 52.0;
+        let env = (1.0 - u * u).max(0.0);
+        let wave = (u * 7.0 - t * pal.speed * 6.5).sin() * 0.65
+            + (u * 13.0 + t * pal.speed * 9.0).cos() * 0.35;
+        let target_y = cy + wave * trace_amp * env;
+        let iy = (target_y * c.scale).round() as i32;
+        for dy in -2..=2 {
+            let fy = (iy + dy) as f32 + 0.5 - target_y * c.scale;
+            let d = fy.abs() / c.scale;
+            if d < 1.7 {
+                let aa = (1.0 - d / 1.7).clamp(0.0, 1.0);
+                c.blend(x, iy + dy, pal.core, aa * 0.95);
+            }
+        }
+    }
+
+    draw_activity_bar(c, mode, t, pal);
+}
+
 pub fn render_overlay_frame(
     buf: &mut [u8],
     w: i32,
@@ -900,33 +1762,58 @@ pub fn render_overlay_frame(
     cfg: &OverlayConfig,
     mode: u8,
     t: f32,
+    flash_age: Option<f32>,
 ) {
     buf.fill(0);
     if cfg.style == "off" {
         return;
     }
-    let accent = cfg.accent.as_deref().and_then(parse_hex_rgb);
-    let pal = theme_palette(&cfg.theme, accent, mode);
+    let pal = resolve_palette(cfg, mode, t);
     let scale = cfg.scale.clamp(0.6, 1.5);
-    let mut c = Canvas { buf, w, h, scale };
+    let mut c = Canvas {
+        buf,
+        w,
+        h,
+        scale,
+        glow: cfg.glow.clamp(0.0, 2.0),
+        breathing: cfg.breathing,
+        show_ticks: cfg.show_ticks,
+        show_bar: cfg.show_bar,
+    };
 
     match cfg.style.as_str() {
         "arc" => render_arc_reactor(&mut c, mode, t, pal),
         "ring" => render_neon_ring(&mut c, t, pal),
         "orb" => render_plasma_orb(&mut c, t, pal),
+        "radar" => render_radar_hud(&mut c, mode, t, pal),
+        "matrix" => render_matrix_hud(&mut c, mode, t, pal),
+        "waveform" => render_waveform_hud(&mut c, mode, t, pal),
         _ => render_jarvis_hud(&mut c, mode, t, pal),
+    }
+
+    if cfg.action_flash {
+        if let Some(age) = flash_age {
+            let cy_shock = match cfg.style.as_str() {
+                "ring" | "orb" => 76.0,
+                "waveform" => 72.0,
+                _ => 68.0,
+            };
+            draw_shockwave(&mut c, cy_shock, age, pal);
+        }
     }
 }
 
-fn compute_position(position: &str, sw: i32, sh: i32, w: i32, h: i32) -> (i32, i32) {
-    let margin_x = 28;
-    let margin_top = 28;
-    let margin_bottom = 56; // clear Windows taskbar
-    match position {
-        "top-left" => (margin_x, margin_top),
-        "top-right" => ((sw - w - margin_x).max(0), margin_top),
-        "bottom-left" => (margin_x, (sh - h - margin_bottom).max(0)),
-        _ => ((sw - w - margin_x).max(0), (sh - h - margin_bottom).max(0)),
+fn compute_position(cfg: &OverlayConfig, sw: i32, sh: i32, w: i32, h: i32) -> (i32, i32) {
+    let mx = cfg.margin_x.clamp(0, 200);
+    let my = cfg.margin_y.clamp(0, 200);
+    let center_x = ((sw - w) / 2).max(0);
+    match cfg.position.as_str() {
+        "top-left" => (mx, my),
+        "top-center" => (center_x, my),
+        "top-right" => ((sw - w - mx).max(0), my),
+        "bottom-left" => (mx, (sh - h - my).max(0)),
+        "bottom-center" => (center_x, (sh - h - my).max(0)),
+        _ => ((sw - w - mx).max(0), (sh - h - my).max(0)),
     }
 }
 
@@ -939,7 +1826,7 @@ unsafe fn create_dib_surface(
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
-            biHeight: -h, // top-down
+            biHeight: -h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -959,11 +1846,16 @@ unsafe fn create_dib_surface(
     Some((hbmp, old_obj, bits_ptr as *mut u8))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlay_thread(
     mode: Arc<AtomicU8>,
     running: Arc<AtomicBool>,
     config: Arc<RwLock<OverlayConfig>>,
     cfg_gen: Arc<AtomicU64>,
+    flash_epoch: Arc<AtomicU64>,
+    preview_mode: Arc<AtomicU8>,
+    preview_until_ms: Arc<AtomicU64>,
+    origin_instant: Instant,
 ) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -976,13 +1868,17 @@ fn overlay_thread(
         };
         let _ = RegisterClassW(&wc);
 
-        let mut cur_cfg = config.read().map(|c| c.clone()).unwrap_or_default();
+        let mut cur_cfg = config
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| OverlayConfig::from_defaults());
         let mut last_gen = cfg_gen.load(Ordering::Acquire);
+        let mut last_flash = flash_epoch.load(Ordering::Acquire);
         let mut cur_w = (BASE_W as f32 * cur_cfg.scale).round().max(32.0) as i32;
         let mut cur_h = (BASE_H as f32 * cur_cfg.scale).round().max(32.0) as i32;
 
         let (sw, sh) = win32::screen_size();
-        let (mut pos_x, mut pos_y) = compute_position(&cur_cfg.position, sw, sh, cur_w, cur_h);
+        let (mut pos_x, mut pos_y) = compute_position(&cur_cfg, sw, sh, cur_w, cur_h);
 
         let ex_style = WS_EX_LAYERED
             | WS_EX_TRANSPARENT
@@ -1020,6 +1916,9 @@ fn overlay_thread(
         };
 
         let mut t = 0.0f32;
+        let mut flash_age: Option<f32> = None;
+        let mut idle_since = Instant::now();
+        let mut dim_mul = 1.0f32;
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
 
         while running.load(Ordering::Relaxed) {
@@ -1050,7 +1949,7 @@ fn overlay_thread(
                     }
                 }
                 let (sw, sh) = win32::screen_size();
-                (pos_x, pos_y) = compute_position(&cur_cfg.position, sw, sh, cur_w, cur_h);
+                (pos_x, pos_y) = compute_position(&cur_cfg, sw, sh, cur_w, cur_h);
 
                 let want_visible = cur_cfg.style != "off";
                 if want_visible != visible {
@@ -1059,11 +1958,41 @@ fn overlay_thread(
                 }
             }
 
+            let fps = cur_cfg.fps.max(15);
+            let dt = 1.0 / (fps as f32);
+
+            let fl = flash_epoch.load(Ordering::Acquire);
+            if fl != last_flash {
+                last_flash = fl;
+                if cur_cfg.action_flash {
+                    flash_age = Some(0.0);
+                }
+                idle_since = Instant::now();
+            }
+
+            let now_ms = origin_instant.elapsed().as_millis() as u64;
+            let p_until = preview_until_ms.load(Ordering::Acquire);
+            let previewing = now_ms < p_until;
+            let eff_mode = if previewing {
+                preview_mode.load(Ordering::Acquire)
+            } else {
+                mode.load(Ordering::Relaxed)
+            };
+
+            if eff_mode != STATE_IDLE || previewing || flash_age.is_some() {
+                idle_since = Instant::now();
+                dim_mul = 1.0;
+            } else if idle_since.elapsed() > Duration::from_secs(3) {
+                let target = cur_cfg.idle_dim.clamp(0.1, 1.0);
+                dim_mul += (target - dim_mul) * (dt * 4.0).clamp(0.0, 1.0);
+            } else {
+                dim_mul = 1.0;
+            }
+
             if visible {
                 let byte_len = (cur_w * cur_h * 4) as usize;
                 let pixels = std::slice::from_raw_parts_mut(bits_ptr, byte_len);
-                let cur_mode = mode.load(Ordering::Relaxed);
-                render_overlay_frame(pixels, cur_w, cur_h, &cur_cfg, cur_mode, t);
+                render_overlay_frame(pixels, cur_w, cur_h, &cur_cfg, eff_mode, t, flash_age);
 
                 let dst_pos = POINT { x: pos_x, y: pos_y };
                 let src_pos = POINT { x: 0, y: 0 };
@@ -1071,7 +2000,8 @@ fn overlay_thread(
                     cx: cur_w,
                     cy: cur_h,
                 };
-                let const_alpha = (cur_cfg.opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+                let eff_opacity = (cur_cfg.opacity.clamp(0.2, 1.0) * dim_mul).clamp(0.05, 1.0);
+                let const_alpha = (eff_opacity * 255.0).round() as u8;
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
@@ -1091,8 +2021,16 @@ fn overlay_thread(
                 );
             }
 
-            t += 0.033;
-            thread::sleep(Duration::from_millis(33)); // smooth 30 FPS HUD
+            if let Some(age) = flash_age {
+                let next_age = age + dt;
+                flash_age = if next_age < FLASH_DURATION_S {
+                    Some(next_age)
+                } else {
+                    None
+                };
+            }
+            t += dt;
+            thread::sleep(Duration::from_millis((1000 / fps) as u64));
         }
 
         SelectObject(mem_dc, old_obj);
@@ -1106,6 +2044,20 @@ fn overlay_thread(
 mod tests {
     use super::*;
 
+    fn test_handle(cfg: OverlayConfig) -> OverlayHandle {
+        OverlayHandle {
+            state: Arc::new(AtomicU8::new(STATE_IDLE)),
+            running: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(RwLock::new(cfg)),
+            cfg_gen: Arc::new(AtomicU64::new(1)),
+            flash_epoch: Arc::new(AtomicU64::new(0)),
+            preview_mode: Arc::new(AtomicU8::new(STATE_IDLE)),
+            preview_until_ms: Arc::new(AtomicU64::new(0)),
+            origin_instant: Instant::now(),
+            persist: false,
+        }
+    }
+
     #[test]
     fn hex_normalization_works() {
         assert_eq!(normalize_hex_color("#ff00aa"), Some("#FF00AA".to_string()));
@@ -1116,71 +2068,93 @@ mod tests {
     }
 
     #[test]
-    fn overlay_patch_validation_and_clamping() {
-        let mut cfg = OverlayConfig::default();
-        cfg.sanitize();
-        assert_eq!(cfg.style, "jarvis");
-        assert_eq!(cfg.theme, "cyber");
-        assert_eq!(cfg.position, "bottom-right");
+    fn overlay_patch_state_colors_presets_and_validation() {
+        let handle = test_handle(OverlayConfig::from_defaults());
 
-        let handle = OverlayHandle {
-            state: Arc::new(AtomicU8::new(STATE_IDLE)),
-            running: Arc::new(AtomicBool::new(false)),
-            config: Arc::new(RwLock::new(cfg)),
-            cfg_gen: Arc::new(AtomicU64::new(1)),
-            persist: false,
-        };
+        assert!(handle
+            .update_config(OverlayPatch {
+                style: Some("invalid_style".to_string()),
+                ..Default::default()
+            })
+            .is_err());
 
-        let err = handle.update_config(OverlayPatch {
-            style: Some("invalid_style".to_string()),
-            ..Default::default()
-        });
-        assert!(err.is_err());
+        assert!(handle
+            .update_config(OverlayPatch {
+                fps: Some(45),
+                ..Default::default()
+            })
+            .is_err());
 
         let ok = handle
             .update_config(OverlayPatch {
-                style: Some("ARC".to_string()),
-                accent: Some(Some("#ff5500".to_string())),
+                style: Some("RADAR".to_string()),
+                reactive_preset: Some("combat".to_string()),
+                state_colors: Some(StateColorsPatch {
+                    idle: Some(Some("#00a8ff".to_string())),
+                    acting: Some(Some("#ff2442".to_string())),
+                    ..Default::default()
+                }),
+                position: Some("top-center".to_string()),
+                margin_x: Some(250),
                 scale: Some(2.5),
                 opacity: Some(0.05),
-                position: Some("top-left".to_string()),
+                fps: Some(60),
+                speed: Some(1.8),
+                glow: Some(1.5),
+                save_preset: Some("My Combat".to_string()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(ok.style, "arc");
-        assert_eq!(ok.accent.as_deref(), Some("#FF5500"));
+
+        assert_eq!(ok.style, "radar");
+        assert_eq!(ok.reactive_preset, "combat");
+        assert_eq!(ok.state_colors.idle.as_deref(), Some("#00A8FF"));
+        assert_eq!(ok.state_colors.acting.as_deref(), Some("#FF2442"));
+        assert_eq!(ok.position, "top-center");
+        assert_eq!(ok.margin_x, 200);
         assert!((ok.scale - 1.5).abs() < 1e-5);
         assert!((ok.opacity - 0.2).abs() < 1e-5);
-        assert_eq!(ok.position, "top-left");
+        assert_eq!(ok.fps, 60);
+        assert!(ok.presets.contains_key("My Combat"));
 
-        // Switching theme clears custom accent unless accent is explicitly passed
-        let ok2 = handle
+        // Reset defaults keeps presets, restores visual knobs
+        let reset = handle
             .update_config(OverlayPatch {
-                theme: Some("crimson".to_string()),
+                reset: Some(true),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(ok2.theme, "crimson");
-        assert_eq!(ok2.accent, None);
+        assert_eq!(reset.style, "jarvis");
+        assert_eq!(reset.reactive_preset, "theme");
+        assert_eq!(reset.state_colors.idle, None);
+        assert!(reset.presets.contains_key("My Combat"));
+
+        // Load and delete named preset
+        let loaded = handle
+            .update_config(OverlayPatch {
+                load_preset: Some("My Combat".to_string()),
+                delete_preset: Some("My Combat".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(loaded.style, "radar");
+        assert_eq!(loaded.reactive_preset, "combat");
+        assert!(!loaded.presets.contains_key("My Combat"));
     }
 
     #[test]
-    fn all_styles_and_themes_render_cleanly() {
+    fn all_8_styles_themes_and_reactive_presets_render_cleanly() {
         for scale in [0.6f32, 1.0, 1.5] {
             let w = (BASE_W as f32 * scale).round() as i32;
             let h = (BASE_H as f32 * scale).round() as i32;
             let mut buf = vec![0u8; (w * h * 4) as usize];
             for style in STYLES {
                 for theme in THEMES {
-                    let cfg = OverlayConfig {
-                        style: style.to_string(),
-                        theme: theme.to_string(),
-                        accent: None,
-                        position: "bottom-right".to_string(),
-                        scale,
-                        opacity: 1.0,
-                    };
-                    render_overlay_frame(&mut buf, w, h, &cfg, STATE_ACTING, 0.5);
+                    let mut cfg = OverlayConfig::from_defaults();
+                    cfg.style = style.to_string();
+                    cfg.theme = theme.to_string();
+                    cfg.scale = scale;
+                    render_overlay_frame(&mut buf, w, h, &cfg, STATE_ACTING, 0.5, Some(0.1));
                     let non_zero_alpha = buf.iter().skip(3).step_by(4).filter(|&&a| a > 0).count();
                     if style == "off" {
                         assert_eq!(non_zero_alpha, 0);
@@ -1193,5 +2167,13 @@ mod tests {
                 }
             }
         }
+
+        // Verify reactive presets resolve distinct palettes
+        let mut cfg = OverlayConfig::from_defaults();
+        cfg.reactive_preset = "combat".to_string();
+        let p_idle = resolve_palette(&cfg, STATE_IDLE, 0.0);
+        let p_act = resolve_palette(&cfg, STATE_ACTING, 0.0);
+        assert!(p_idle.mid.2 > p_idle.mid.0); // electric blue idle
+        assert!(p_act.mid.0 > p_act.mid.2); // crimson red acting
     }
 }

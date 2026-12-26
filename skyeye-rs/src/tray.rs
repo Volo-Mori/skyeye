@@ -10,25 +10,28 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, ShellExecuteW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
     HMENU, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::overlay::{OverlayPatch, POSITIONS, STYLES, THEMES};
+use crate::overlay::{OverlayPatch, POSITIONS, REACTIVE_PRESETS, STYLES, THEMES};
 use crate::state::AppState;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_CLOSE_TRAY: u32 = WM_APP + 2;
 
+const CMD_OPEN_STUDIO: u32 = 900;
 const CMD_STYLE_BASE: u32 = 1000;
+const CMD_REACTIVE_BASE: u32 = 1050;
 const CMD_THEME_BASE: u32 = 1100;
 const CMD_POS_BASE: u32 = 1200;
 const CMD_SCALE_BASE: u32 = 1300;
@@ -193,18 +196,26 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         let _ = DestroyMenu(root);
         return;
     };
+    let Ok(reactive_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(style_menu);
+        let _ = DestroyMenu(root);
+        return;
+    };
     let Ok(theme_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(root);
         return;
     };
     let Ok(pos_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(theme_menu);
         let _ = DestroyMenu(root);
         return;
     };
     let Ok(scale_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(theme_menu);
         let _ = DestroyMenu(pos_menu);
@@ -212,6 +223,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         return;
     };
     let Ok(opacity_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(theme_menu);
         let _ = DestroyMenu(pos_menu);
@@ -229,10 +241,30 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
             "arc" => "Arc Reactor",
             "ring" => "Neon Ring",
             "orb" => "Plasma Orb",
+            "radar" => "Sonar Radar",
+            "matrix" => "Digital Matrix",
+            "waveform" => "Waveform EQ",
             "off" => "Off (Hidden)",
             _ => s,
         };
         append_checked_item(style_menu, CMD_STYLE_BASE + idx as u32, label, cfg.style == *s);
+    }
+
+    for (idx, rp) in REACTIVE_PRESETS.iter().enumerate() {
+        let label = match *rp {
+            "theme" => "Theme Default",
+            "combat" => "Combat (Blue Idle -> Red Acting)",
+            "stealth" => "Stealth (Silver -> Cyan)",
+            "overdrive" => "Overdrive (Green -> Magenta)",
+            "rainbow" => "Rainbow Cycle",
+            _ => rp,
+        };
+        append_checked_item(
+            reactive_menu,
+            CMD_REACTIVE_BASE + idx as u32,
+            label,
+            cfg.reactive_preset == *rp,
+        );
     }
 
     for (idx, th) in THEMES.iter().enumerate() {
@@ -249,7 +281,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
             theme_menu,
             CMD_THEME_BASE + idx as u32,
             label,
-            cfg.accent.is_none() && cfg.theme == *th,
+            cfg.accent.is_none() && cfg.reactive_preset == "theme" && cfg.theme == *th,
         );
     }
 
@@ -257,8 +289,10 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         let label = match *pos {
             "top-right" => "Top Right",
             "top-left" => "Top Left",
+            "top-center" => "Top Center",
             "bottom-right" => "Bottom Right",
             "bottom-left" => "Bottom Left",
+            "bottom-center" => "Bottom Center",
             _ => pos,
         };
         append_checked_item(pos_menu, CMD_POS_BASE + idx as u32, label, cfg.position == *pos);
@@ -284,7 +318,10 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         );
     }
 
+    let _ = AppendMenuW(root, MF_STRING, CMD_OPEN_STUDIO as usize, w!("Open HUD Studio..."));
+    let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(root, MF_POPUP, style_menu.0 as usize, w!("Style"));
+    let _ = AppendMenuW(root, MF_POPUP, reactive_menu.0 as usize, w!("Reactive Mode"));
     let _ = AppendMenuW(root, MF_POPUP, theme_menu.0 as usize, w!("Theme"));
     let _ = AppendMenuW(root, MF_POPUP, pos_menu.0 as usize, w!("Position"));
     let _ = AppendMenuW(root, MF_POPUP, scale_menu.0 as usize, w!("Scale"));
@@ -319,16 +356,36 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
 }
 
 fn handle_menu_command(cmd: u32, state: &Arc<AppState>) {
-    if (CMD_STYLE_BASE..CMD_STYLE_BASE + STYLES.len() as u32).contains(&cmd) {
+    if cmd == CMD_OPEN_STUDIO {
+        let url = format!("http://127.0.0.1:{}/studio#{}", state.port, state.auth_token);
+        let wide = to_wide_null(&url);
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    } else if (CMD_STYLE_BASE..CMD_STYLE_BASE + STYLES.len() as u32).contains(&cmd) {
         let s = STYLES[(cmd - CMD_STYLE_BASE) as usize];
         let _ = state.overlay.update_config(OverlayPatch {
             style: Some(s.to_string()),
+            ..Default::default()
+        });
+    } else if (CMD_REACTIVE_BASE..CMD_REACTIVE_BASE + REACTIVE_PRESETS.len() as u32).contains(&cmd) {
+        let rp = REACTIVE_PRESETS[(cmd - CMD_REACTIVE_BASE) as usize];
+        let _ = state.overlay.update_config(OverlayPatch {
+            reactive_preset: Some(rp.to_string()),
             ..Default::default()
         });
     } else if (CMD_THEME_BASE..CMD_THEME_BASE + THEMES.len() as u32).contains(&cmd) {
         let th = THEMES[(cmd - CMD_THEME_BASE) as usize];
         let _ = state.overlay.update_config(OverlayPatch {
             theme: Some(th.to_string()),
+            reactive_preset: Some("theme".to_string()),
             ..Default::default()
         });
     } else if (CMD_POS_BASE..CMD_POS_BASE + POSITIONS.len() as u32).contains(&cmd) {

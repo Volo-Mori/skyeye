@@ -26,12 +26,15 @@ use rand::RngCore;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use crate::overlay::{OverlayHandle, OverlayPatch, POSITIONS, STYLES, THEMES};
+use crate::overlay::{
+    FPS_OPTIONS, OverlayHandle, OverlayPatch, POSITIONS, REACTIVE_PRESETS, STYLES, THEMES,
+};
 use crate::state::AppState;
 use crate::tray::TrayHandle;
 use crate::uia::UiaHandle;
 
 const DEFAULT_PORT: u16 = 17777;
+const STUDIO_HTML: &str = include_str!("studio.html");
 
 fn init_auth_token() -> String {
     let mut bytes = [0u8; 32];
@@ -65,13 +68,16 @@ async fn reject_with_drain(req: Request, code: StatusCode, msg: &str) -> Respons
     resp
 }
 
-/// Hardened middleware: loopback Host allowlist, Origin/Sec-Fetch-Site CSRF guard, Bearer auth.
+/// Hardened middleware: loopback Host allowlist, strict CSRF guard, Bearer auth.
+/// Browser `Origin: http://127.0.0.1:<port>` is permitted ONLY on `/overlay` and `/overlay/preview`
+/// (with valid Bearer auth). All other endpoints reject ANY Origin / Sec-Fetch-Site header.
 async fn security_guard(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
     let headers = req.headers();
+    let path = req.uri().path();
 
     let host_raw = headers
         .get(header::HOST)
@@ -82,11 +88,38 @@ async fn security_guard(
         return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden host").await;
     }
 
-    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+    let is_studio_page = path == "/studio" && req.method() == axum::http::Method::GET;
+    let is_overlay_api = path == "/overlay" || path == "/overlay/preview";
+    let expected_origin = format!("http://127.0.0.1:{}", state.port);
+
+    if is_studio_page {
+        if headers.contains_key(header::ORIGIN) {
+            return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden origin").await;
+        }
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs != "none" && sfs != "same-origin" {
+                return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden fetch site").await;
+            }
+        }
+        return next.run(req).await;
+    }
+
+    if is_overlay_api {
+        if let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            if orig != expected_origin {
+                return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden origin").await;
+            }
+        }
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs != "same-origin" {
+                return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden fetch site").await;
+            }
+        }
+    } else if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
         return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden host").await;
     }
 
-    if req.uri().path() != "/status" {
+    if path != "/status" {
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -339,6 +372,28 @@ async fn handle_say(State(state): State<Arc<AppState>>, Json(body): Json<Value>)
     json_resp(StatusCode::OK, json!({ "ok": true }))
 }
 
+async fn handle_studio() -> Response {
+    let mut resp = (StatusCode::OK, STUDIO_HTML).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'self' 'unsafe-inline'; connect-src 'self'"),
+    );
+    resp
+}
+
 async fn handle_get_overlay(State(state): State<Arc<AppState>>) -> Response {
     let cfg = state.overlay.get_config();
     json_resp(
@@ -348,9 +403,15 @@ async fn handle_get_overlay(State(state): State<Arc<AppState>>) -> Response {
             "config": cfg,
             "styles": STYLES,
             "themes": THEMES,
+            "reactive_presets": REACTIVE_PRESETS,
             "positions": POSITIONS,
+            "fps_options": FPS_OPTIONS,
             "scale_range": [0.6, 1.5],
             "opacity_range": [0.2, 1.0],
+            "idle_dim_range": [0.1, 1.0],
+            "speed_range": [0.2, 3.0],
+            "glow_range": [0.0, 2.0],
+            "margin_range": [0, 200],
         }),
     )
 }
@@ -367,6 +428,27 @@ async fn handle_post_overlay(State(state): State<Arc<AppState>>, Json(body): Jso
     };
     match state.overlay.update_config(patch) {
         Ok(cfg) => json_resp(StatusCode::OK, json!({ "ok": true, "config": cfg })),
+        Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
+    }
+}
+
+async fn handle_overlay_preview(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mode = body
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("acting");
+    let duration_ms = body
+        .get("duration_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2000);
+    match state.overlay.preview_state(mode, duration_ms) {
+        Ok(()) => json_resp(
+            StatusCode::OK,
+            json!({ "ok": true, "state": mode, "duration_ms": duration_ms.clamp(200, 10_000) }),
+        ),
         Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
     }
 }
@@ -431,7 +513,7 @@ async fn main() {
     } else {
         OverlayHandle::spawn()
     };
-    let state = Arc::new(AppState::new(token, screen_w, screen_h, uia, overlay.clone()));
+    let state = Arc::new(AppState::new(port, token, screen_w, screen_h, uia, overlay.clone()));
 
     let tray = if no_overlay {
         TrayHandle::disabled()
@@ -444,6 +526,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/status", get(handle_status))
+        .route("/studio", get(handle_studio))
         .route("/windows", get(handle_windows))
         .route("/ui", get(handle_ui))
         .route("/frame", get(handle_frame))
@@ -458,6 +541,10 @@ async fn main() {
                 .post(handle_post_overlay)
                 .route_layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/overlay/preview",
+            post(handle_overlay_preview).route_layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/pause", post(handle_pause))
         .route("/resume", post(handle_resume))
         .route("/stop", post(handle_stop))
@@ -468,7 +555,7 @@ async fn main() {
         .with_state(Arc::clone(&state));
 
     println!(
-        "SkyEye Rust v2.1.0 listening on http://{addr} (overlay={}, auth=bearer, uia=CUIAutomation8)",
+        "SkyEye Rust v2.2.0 listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
         if no_overlay { "off" } else { "on" }
     );
 
