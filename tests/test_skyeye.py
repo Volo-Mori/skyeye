@@ -277,6 +277,84 @@ class SkyEyeV10Tests(unittest.TestCase):
         self.assertTrue(step["settled"])
         self.assertLess(step["elapsed_ms"], 250.0)
 
+    def test_overlay_get_and_live_switching(self) -> None:
+        if not os.environ.get("SKYEYE_BIN"):
+            self.skipTest("/overlay endpoint requires Rust skyeye.exe v2.1.0+")
+        ui_file = TOKEN_FILE.parent / "ui.json"
+        had_ui_file = ui_file.exists()
+        orig_raw = ui_file.read_text(encoding="utf-8") if had_ui_file else None
+
+        try:
+            g = _req("GET", "/overlay")
+            self.assertTrue(g["ok"])
+            self.assertIn("config", g)
+            for s in ("jarvis", "arc", "ring", "orb", "off"):
+                self.assertIn(s, g["styles"])
+            for th in ("cyber", "crimson", "amber", "emerald", "violet", "mono"):
+                self.assertIn(th, g["themes"])
+
+            p1 = _req(
+                "POST",
+                "/overlay",
+                {
+                    "style": "arc",
+                    "theme": "crimson",
+                    "accent": "#11aabb",
+                    "position": "top-left",
+                    "scale": 1.25,
+                    "opacity": 0.75,
+                },
+            )
+            self.assertTrue(p1["ok"])
+            cfg1 = p1["config"]
+            self.assertEqual(cfg1["style"], "arc")
+            self.assertEqual(cfg1["theme"], "crimson")
+            self.assertEqual(cfg1["accent"], "#11AABB")
+            self.assertEqual(cfg1["position"], "top-left")
+            self.assertAlmostEqual(cfg1["scale"], 1.25, places=3)
+            self.assertAlmostEqual(cfg1["opacity"], 0.75, places=3)
+
+            # Verify persisted to ui.json and reflected by GET /overlay
+            self.assertTrue(ui_file.exists())
+            saved = json.loads(ui_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["style"], "arc")
+            self.assertEqual(saved["accent"], "#11AABB")
+
+            # Switching theme without accent clears custom accent
+            p2 = _req("POST", "/overlay", {"theme": "emerald", "style": "orb"})
+            self.assertTrue(p2["ok"])
+            self.assertEqual(p2["config"]["theme"], "emerald")
+            self.assertEqual(p2["config"]["style"], "orb")
+            self.assertIsNone(p2["config"]["accent"])
+
+            # Invalid style returns HTTP 400
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _req("POST", "/overlay", {"style": "nope"})
+            try:
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                ctx.exception.close()
+        finally:
+            if had_ui_file and orig_raw is not None:
+                try:
+                    orig_cfg = json.loads(orig_raw)
+                    _req("POST", "/overlay", orig_cfg)
+                except Exception:
+                    ui_file.write_text(orig_raw, encoding="utf-8")
+            else:
+                _req(
+                    "POST",
+                    "/overlay",
+                    {
+                        "style": "jarvis",
+                        "theme": "cyber",
+                        "accent": None,
+                        "position": "bottom-right",
+                        "scale": 1.0,
+                        "opacity": 1.0,
+                    },
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

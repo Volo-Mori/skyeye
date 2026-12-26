@@ -1,8 +1,8 @@
 [package]
 name = "skyeye"
-version = "2.0.0-alpha.2"
+version = "2.1.0"
 edition = "2021"
-description = "Native Rust SkyEye desktop control daemon (HTTP/1.1 keep-alive + CUIAutomation8 + SendInput + WinRT OCR + layered overlay)"
+description = "Native Rust SkyEye desktop control daemon (HTTP/1.1 keep-alive + CUIAutomation8 + SendInput + WinRT OCR + customizable HUD & tray)"
 license = "MIT"
 
 [[bin]]
@@ -36,6 +36,7 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 

@@ -4,6 +4,7 @@ mod esc;
 mod ocr;
 mod overlay;
 mod state;
+mod tray;
 mod uia;
 mod win32;
 
@@ -25,8 +26,9 @@ use rand::RngCore;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use crate::overlay::OverlayHandle;
+use crate::overlay::{OverlayHandle, OverlayPatch, POSITIONS, STYLES, THEMES};
 use crate::state::AppState;
+use crate::tray::TrayHandle;
 use crate::uia::UiaHandle;
 
 const DEFAULT_PORT: u16 = 17777;
@@ -337,6 +339,38 @@ async fn handle_say(State(state): State<Arc<AppState>>, Json(body): Json<Value>)
     json_resp(StatusCode::OK, json!({ "ok": true }))
 }
 
+async fn handle_get_overlay(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = state.overlay.get_config();
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "config": cfg,
+            "styles": STYLES,
+            "themes": THEMES,
+            "positions": POSITIONS,
+            "scale_range": [0.6, 1.5],
+            "opacity_range": [0.2, 1.0],
+        }),
+    )
+}
+
+async fn handle_post_overlay(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let patch: OverlayPatch = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": format!("invalid overlay payload: {e}") }),
+            );
+        }
+    };
+    match state.overlay.update_config(patch) {
+        Ok(cfg) => json_resp(StatusCode::OK, json!({ "ok": true, "config": cfg })),
+        Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
+    }
+}
+
 async fn handle_pause(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let reason = body
         .get("reason")
@@ -399,6 +433,12 @@ async fn main() {
     };
     let state = Arc::new(AppState::new(token, screen_w, screen_h, uia, overlay.clone()));
 
+    let tray = if no_overlay {
+        TrayHandle::disabled()
+    } else {
+        TrayHandle::spawn(Arc::clone(&state))
+    };
+
     let esc_running = Arc::new(AtomicBool::new(true));
     esc::spawn_esc_listener(Arc::clone(&state), Arc::clone(&esc_running));
 
@@ -412,6 +452,7 @@ async fn main() {
         .route("/wait_change", post(handle_wait_change))
         .route("/act", post(handle_act))
         .route("/say", post(handle_say))
+        .route("/overlay", get(handle_get_overlay).post(handle_post_overlay))
         .route("/pause", post(handle_pause))
         .route("/resume", post(handle_resume))
         .route("/stop", post(handle_stop))
@@ -422,7 +463,7 @@ async fn main() {
         .with_state(Arc::clone(&state));
 
     println!(
-        "SkyEye Rust v2 listening on http://{addr} (overlay={}, auth=bearer, uia=CUIAutomation8)",
+        "SkyEye Rust v2.1.0 listening on http://{addr} (overlay={}, auth=bearer, uia=CUIAutomation8)",
         if no_overlay { "off" } else { "on" }
     );
 
@@ -438,5 +479,6 @@ async fn main() {
         .expect("axum server error");
 
     esc_running.store(false, Ordering::Relaxed);
+    tray.stop();
     overlay.stop();
 }

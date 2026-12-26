@@ -1,10 +1,10 @@
-# SkyEye v2.0.0
+# SkyEye v2.1.0
 
-Fast, local, zero-API-key Windows desktop control daemon (**1.76 MB single native Rust `.exe`**) + MCP screen/audio perception server (`skyeye-sense`).
+Fast, local, zero-API-key Windows desktop control daemon (**1.92 MB single native Rust `.exe`**) + MCP screen/audio perception server (`skyeye-sense`).
 
 - **Zero Tkinter / zero C# / zero Python runtime required** for core desktop control.
 - **Hardened localhost API** on `127.0.0.1:17777` (Bearer auth, loopback `Host` allowlist, `Origin`/`Sec-Fetch-Site` CSRF blocking).
-- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with generation-scoped refs, batched `SendInput` Unicode typing/clicks, `UpdateLayeredWindow` click-through orb (`WDA_EXCLUDEFROMCAPTURE`), double-`Esc` pause, `BitBlt` + JPEG `/frame`, and `windows::Media::Ocr`.
+- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with generation-scoped refs, batched `SendInput` Unicode typing/clicks (including lossless Win11 Notepad `EM_REPLACESEL`), customizable click-through `UpdateLayeredWindow` HUD (`WDA_EXCLUDEFROMCAPTURE`) + native Win32 system tray menu, double-`Esc` pause, `BitBlt` + JPEG `/frame`, and `windows::Media::Ocr`.
 
 ## Benchmarks: v1.0.0 (Python + C#) vs v2.0.0 (Native Rust)
 
@@ -17,7 +17,7 @@ Fast, local, zero-API-key Windows desktop control daemon (**1.76 MB single nativ
 | `/ui` warm (avg) | `30.1 ms` | **`24.7 ms`** | 1.2× faster |
 | `/frame` (`BitBlt` + JPEG 1280w) | — | **`43.0 ms`** | native Rust |
 | `/ocr` (WinRT OCR) | `~93 ms` (Python) | **`118.4 ms`** | native Rust (in-daemon) |
-| Core binary size | Python + `.NET` + `FastUIA.exe` | **`1.76 MB`** | single `.exe` |
+| Core binary size | Python + `.NET` + `FastUIA.exe` | **`1.92 MB`** (v2.1.0 w/ HUD + tray) | single `.exe` |
 
 *Pure-RAM 30 FPS replay (`sense/`): `~151 ms` encode via `ddagrab` + `h264_nvenc` + WASAPI loopback audio.*
 
@@ -80,12 +80,44 @@ Add to your MCP client config:
 }
 ```
 
+## Customizable Overlay, Tray Menu & `/overlay` API (v2.1.0)
+
+SkyEye's click-through HUD (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`, invisible to screenshots/recordings) is customizable live with zero restart, and persists preferences to `%LOCALAPPDATA%\SkyEye\ui.json` (auto-created with defaults if missing).
+
+### Overlay Styles (`style`)
+| Style | Description |
+|---|---|
+| `jarvis` *(default)* | 140×152 concentric counter-rotating HUD rings + 17×17 LED dot-matrix sphere + 11-cell activity bar |
+| `arc` | Segmented radial energy reactor core with rotating 30-tick reticle and smooth bloom |
+| `ring` | Minimal ultra-thin neon halo ring with orbiting comet tail and breathing echo |
+| `orb` | Compact floating plasma orb with internal interference filaments |
+| `off` | Hidden / headless overlay (tray icon remains active so you can re-enable anytime) |
+
+### Color Themes (`theme`) & Custom Accent (`accent`)
+- **Built-in themes:** `cyber` *(default teal/cyan/mint)*, `crimson` *(red/gold)*, `amber` *(tactical orange/gold)*, `emerald` *(matrix green)*, `violet` *(synthwave purple)*, `mono` *(stealth white/silver)*.
+- **Custom hex accent:** Set `"accent": "#RRGGBB"` to tint any style with a custom color (`null` or switching preset themes clears it).
+- **Layout:** `position` (`top-right`, `top-left`, `bottom-right` *(default)*, `bottom-left`), `scale` (`0.6`–`1.5`), `opacity` (`0.2`–`1.0`).
+
+### Native Win32 System Tray Menu
+Right-click the **SkyEye** icon in the Windows notification area (built with pure `Shell_NotifyIconW` + `CreatePopupMenu`, zero external GUI crates) to switch **Style**, **Theme**, **Position**, **Scale**, **Opacity**, **Pause/Resume Automation**, or **Quit SkyEye** in one click. Double-click the tray icon to toggle Pause/Resume.
+
+### `/overlay` HTTP Endpoints (Bearer Auth Required)
+- **`GET /overlay`** — Returns the current `config` along with supported `styles`, `themes`, `positions`, `scale_range`, and `opacity_range`.
+- **`POST /overlay`** — Live-updates any subset of `{ style, theme, accent, position, scale, opacity }` and saves to `ui.json` immediately:
+  ```powershell
+  $tok = (Get-Content "$env:LOCALAPPDATA\SkyEye\token" -Raw).Trim()
+  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:17777/overlay" `
+    -Headers @{ Authorization = "Bearer $tok" } -ContentType "application/json" `
+    -Body '{"style":"arc","theme":"crimson","position":"top-right","scale":1.1,"opacity":0.9}'
+  ```
+
 ## Architecture
 ### Native Rust Core (`skyeye-rs/`)
-- `src/main.rs` — Hardened `axum` HTTP/1.1 keep-alive server (`127.0.0.1:17777`), Bearer auth (`%LOCALAPPDATA%\SkyEye\token`), `/status`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/say`, `/pause`, `/resume`, `/stop`.
+- `src/main.rs` — Hardened `axum` HTTP/1.1 keep-alive server (`127.0.0.1:17777`), Bearer auth (`%LOCALAPPDATA%\SkyEye\token`), `/status`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/say`, `/overlay`, `/pause`, `/resume`, `/stop`.
 - `src/uia.rs` — Dedicated COM MTA worker owning `CUIAutomation8` with `CacheRequest` batching, generation-scoped refs (`g{gen}:{id}`), and `diff=1` delta mode.
-- `src/win32.rs` — DPI-aware window enumeration, UIPI elevation check, focus/close, virtual-screen mouse clicks, and chunked `SendInput` Unicode typing/hotkeys.
-- `src/overlay.rs` — Click-through layered orb (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`).
+- `src/win32.rs` — DPI-aware window enumeration, UIPI elevation check, focus/close (with retry + Alt foreground-lock fallback), virtual-screen mouse clicks, and chunked `SendInput` Unicode typing/hotkeys + lossless Win11 Notepad `EM_REPLACESEL`.
+- `src/overlay.rs` — Click-through layered HUD engine (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`) with 5 styles, 6 themes + custom hex accent, scaling, opacity, and `%LOCALAPPDATA%\SkyEye\ui.json` persistence.
+- `src/tray.rs` — Lightweight native Win32 system tray icon & context menu (`Shell_NotifyIconW` + `CreatePopupMenu`).
 - `src/esc.rs` — Double-`Esc` emergency pause listener.
 - `src/capture.rs` — Win32 `BitBlt` capture, luma thumbnail diffing, and pure-Rust JPEG encoding.
 - `src/ocr.rs` — Native Windows WinRT OCR (`windows::Media::Ocr`).
