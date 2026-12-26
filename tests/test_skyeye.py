@@ -43,8 +43,10 @@ class SkyEyeV10Tests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        bin_override = os.environ.get("SKYEYE_BIN")
+        cmd = [bin_override, "--no-overlay"] if bin_override else [sys.executable, str(ROOT / "daemon.py"), "--no-overlay"]
         cls.proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "daemon.py"), "--no-overlay"],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
