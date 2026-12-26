@@ -119,6 +119,8 @@ pub async fn run_actions(
         .unwrap_or_else(|| state.get_policy_mode());
 
     state.acting.store(true, Ordering::SeqCst);
+    state.overlay.set_click_through(true);
+    state.hud_card.set_click_through(true);
     state.overlay.set_mode("acting");
     state.overlay.trigger_flash();
     let t_batch = Instant::now();
@@ -216,8 +218,10 @@ pub async fn run_actions(
             continue;
         }
 
-        // 3. Confirm Policy (or confirm_high_impact for launch / close_window / alt+f4)
-        let needs_confirm = is_side_effect_op(&op)
+        // 3. Confirm Policy (completely bypassed when never_ask_approval is true)
+        let never_ask = state.never_ask_approval.load(Ordering::SeqCst);
+        let needs_confirm = !never_ask
+            && is_side_effect_op(&op)
             && (policy_mode == "confirm"
                 || (state.confirm_high_impact.load(Ordering::SeqCst)
                     && is_high_impact_op(&op, act)));
@@ -477,6 +481,8 @@ pub async fn run_actions(
     }
 
     state.acting.store(false, Ordering::SeqCst);
+    state.overlay.set_click_through(false);
+    state.hud_card.set_click_through(false);
     if !state.paused.load(Ordering::SeqCst) {
         state.overlay.set_mode("idle");
     }

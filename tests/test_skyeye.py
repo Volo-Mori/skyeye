@@ -65,6 +65,8 @@ class SkyEyeV10Tests(unittest.TestCase):
                 time.sleep(0.1)
         else:
             raise RuntimeError("SkyEye daemon failed to start in time")
+        if bin_override:
+            _req("POST", "/overlay", {"physical_takeover": False})
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -370,7 +372,7 @@ class SkyEyeV10Tests(unittest.TestCase):
         with urllib.request.urlopen(f"{BASE}/studio", timeout=5) as resp:
             html = resp.read().decode("utf-8")
             self.assertEqual(resp.status, 200)
-            self.assertIn("SkyEye HUD Studio", html)
+            self.assertIn("SkyEye Cockpit Studio", html)
 
         # Invalid style returns HTTP 400
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -499,6 +501,104 @@ class SkyEyeV10Tests(unittest.TestCase):
         self.assertTrue(doc["uia_com"])
         self.assertTrue(doc["bitblt_capture"])
         self.assertIn("port_17777", doc)
+
+    def test_v24_hud_cards_never_ask_and_physics_config(self) -> None:
+        bin_override = os.environ.get("SKYEYE_BIN")
+        if not bin_override:
+            self.skipTest("v2.4.0 endpoints require Rust skyeye.exe")
+
+        # 1. Zero-approval defaults in /status & /overlay
+        st = _req("GET", "/status")
+        self.assertIn("never_ask_approval", st)
+        self.assertTrue(st["never_ask_approval"])
+        self.assertEqual(st["policy_mode"], "auto")
+        self.assertFalse(st["confirm_high_impact"])
+
+        # 2. Physics + free_move clamping and flick validation
+        ov = _req(
+            "POST",
+            "/overlay",
+            {
+                "free_move": True,
+                "pos_x": 240,
+                "pos_y": 140,
+                "physics": True,
+                "bounciness": 9.0,
+                "friction": 0.1,
+                "gravity": 5.0,
+                "flick": [120.0, -80.0],
+                "never_ask_approval": True,
+            },
+        )
+        self.assertTrue(ov["ok"])
+        cfg = ov["config"]
+        self.assertTrue(cfg["free_move"])
+        self.assertEqual(cfg["pos_x"], 240)
+        self.assertEqual(cfg["pos_y"], 140)
+        self.assertAlmostEqual(cfg["bounciness"], 0.95, places=3)
+        self.assertAlmostEqual(cfg["friction"], 0.92, places=3)
+        self.assertAlmostEqual(cfg["gravity"], 2.0, places=3)
+        self.assertTrue(cfg["never_ask_approval"])
+
+        # 3. never_ask_approval=True bypasses Confirm Pill even if policy_mode="confirm"
+        bypass = _req(
+            "POST",
+            "/act",
+            {"policy_mode": "confirm", "actions": [{"op": "sleep", "ms": 0}]},
+        )
+        self.assertTrue(bypass["ok"])
+        self.assertEqual(bypass["executed"], 1)
+
+        # 4. POST /hud text + diagram + GET /hud + clear
+        h_text = _req(
+            "POST",
+            "/hud",
+            {
+                "mode": "text",
+                "title": "Test Typewriter",
+                "text": "Hello from SkyEye v2.4.0 floating HUD card.",
+                "duration_ms": 4000,
+                "typewriter": True,
+            },
+        )
+        self.assertTrue(h_text["ok"])
+        self.assertEqual(h_text["card"]["mode"], "text")
+
+        h_diag = _req(
+            "POST",
+            "/hud",
+            {
+                "mode": "diagram",
+                "title": "Pipeline",
+                "diagram": "User -> SkyEye -> Win32 UIA -> Notepad",
+                "duration_ms": 4000,
+            },
+        )
+        self.assertTrue(h_diag["ok"])
+        self.assertEqual(h_diag["card"]["mode"], "diagram")
+        self.assertGreaterEqual(len(h_diag["card"]["nodes"]), 4)
+        self.assertGreaterEqual(len(h_diag["card"]["edges"]), 3)
+
+        feed = _req("GET", "/hud")
+        self.assertTrue(feed["ok"])
+        self.assertGreaterEqual(feed["count"], 2)
+
+        # Cross-origin /hud must return 403
+        tok = _load_token()
+        bad = urllib.request.Request(
+            f"{BASE}/hud",
+            method="GET",
+            headers={"Origin": "https://evil.com", "Authorization": f"Bearer {tok}"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_evil:
+            urllib.request.urlopen(bad, timeout=5)
+        try:
+            self.assertEqual(ctx_evil.exception.code, 403)
+        finally:
+            ctx_evil.exception.close()
+
+        h_clr = _req("POST", "/hud", {"mode": "clear"})
+        self.assertTrue(h_clr["ok"])
 
 
 if __name__ == "__main__":

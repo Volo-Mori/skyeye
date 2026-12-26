@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,11 +16,15 @@ use windows::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetCursorPos,
+    GetWindowLongPtrW, GetWindowLongW, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, GWLP_USERDATA,
 };
 use windows::core::w;
 
@@ -144,6 +148,14 @@ pub struct OverlayProfile {
     pub physical_takeover: bool,
     pub policy_mode: String,
     pub confirm_high_impact: bool,
+    pub never_ask_approval: bool,
+    pub free_move: bool,
+    pub pos_x: Option<i32>,
+    pub pos_y: Option<i32>,
+    pub physics: bool,
+    pub bounciness: f32,
+    pub friction: f32,
+    pub gravity: f32,
 }
 
 impl Default for OverlayProfile {
@@ -174,6 +186,14 @@ impl Default for OverlayProfile {
             physical_takeover: true,
             policy_mode: "auto".to_string(),
             confirm_high_impact: false,
+            never_ask_approval: true,
+            free_move: true,
+            pos_x: None,
+            pos_y: None,
+            physics: true,
+            bounciness: 0.78,
+            friction: 0.985,
+            gravity: 0.0,
         }
     }
 }
@@ -229,6 +249,18 @@ impl OverlayProfile {
             self.glow = 1.0;
         }
         self.glow = self.glow.clamp(0.0, 2.0);
+        if !self.bounciness.is_finite() {
+            self.bounciness = 0.78;
+        }
+        self.bounciness = self.bounciness.clamp(0.3, 0.95);
+        if !self.friction.is_finite() {
+            self.friction = 0.985;
+        }
+        self.friction = self.friction.clamp(0.92, 0.995);
+        if !self.gravity.is_finite() {
+            self.gravity = 0.0;
+        }
+        self.gravity = self.gravity.clamp(0.0, 2.0);
 
         if let Some(raw) = self.accent.take() {
             if let Some(norm) = normalize_hex_color(&raw) {
@@ -267,6 +299,14 @@ pub struct OverlayConfig {
     pub physical_takeover: bool,
     pub policy_mode: String,
     pub confirm_high_impact: bool,
+    pub never_ask_approval: bool,
+    pub free_move: bool,
+    pub pos_x: Option<i32>,
+    pub pos_y: Option<i32>,
+    pub physics: bool,
+    pub bounciness: f32,
+    pub friction: f32,
+    pub gravity: f32,
     pub presets: BTreeMap<String, OverlayProfile>,
 }
 
@@ -304,6 +344,14 @@ impl OverlayConfig {
             physical_takeover: self.physical_takeover,
             policy_mode: self.policy_mode.clone(),
             confirm_high_impact: self.confirm_high_impact,
+            never_ask_approval: self.never_ask_approval,
+            free_move: self.free_move,
+            pos_x: self.pos_x,
+            pos_y: self.pos_y,
+            physics: self.physics,
+            bounciness: self.bounciness,
+            friction: self.friction,
+            gravity: self.gravity,
         }
     }
 
@@ -333,6 +381,14 @@ impl OverlayConfig {
         self.physical_takeover = p.physical_takeover;
         self.policy_mode = p.policy_mode.clone();
         self.confirm_high_impact = p.confirm_high_impact;
+        self.never_ask_approval = p.never_ask_approval;
+        self.free_move = p.free_move;
+        self.pos_x = p.pos_x;
+        self.pos_y = p.pos_y;
+        self.physics = p.physics;
+        self.bounciness = p.bounciness;
+        self.friction = p.friction;
+        self.gravity = p.gravity;
     }
 
     pub fn sanitize(&mut self) {
@@ -382,6 +438,15 @@ pub struct OverlayPatch {
     pub physical_takeover: Option<bool>,
     pub policy_mode: Option<String>,
     pub confirm_high_impact: Option<bool>,
+    pub never_ask_approval: Option<bool>,
+    pub free_move: Option<bool>,
+    pub pos_x: Option<i32>,
+    pub pos_y: Option<i32>,
+    pub physics: Option<bool>,
+    pub bounciness: Option<f32>,
+    pub friction: Option<f32>,
+    pub gravity: Option<f32>,
+    pub flick: Option<[f32; 2]>,
     pub save_preset: Option<String>,
     pub load_preset: Option<String>,
     pub delete_preset: Option<String>,
@@ -534,6 +599,11 @@ pub struct OverlayHandle {
     preview_mode: Arc<AtomicU8>,
     preview_until_ms: Arc<AtomicU64>,
     origin_instant: Instant,
+    hwnd: Arc<AtomicIsize>,
+    force_click_through: Arc<AtomicBool>,
+    dragging_flag: Arc<AtomicBool>,
+    bounds: Arc<Mutex<(i32, i32, i32, i32)>>,
+    flick_impulse: Arc<Mutex<Option<(f32, f32)>>>,
     persist: bool,
 }
 
@@ -549,6 +619,11 @@ impl OverlayHandle {
             preview_mode: Arc::new(AtomicU8::new(STATE_IDLE)),
             preview_until_ms: Arc::new(AtomicU64::new(0)),
             origin_instant: Instant::now(),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            force_click_through: Arc::new(AtomicBool::new(false)),
+            dragging_flag: Arc::new(AtomicBool::new(false)),
+            bounds: Arc::new(Mutex::new((1600, 860, BASE_W, BASE_H))),
+            flick_impulse: Arc::new(Mutex::new(None)),
             persist: true,
         }
     }
@@ -563,17 +638,31 @@ impl OverlayHandle {
         let preview_mode = Arc::new(AtomicU8::new(STATE_IDLE));
         let preview_until_ms = Arc::new(AtomicU64::new(0));
         let origin_instant = Instant::now();
+        let hwnd = Arc::new(AtomicIsize::new(0));
+        let force_click_through = Arc::new(AtomicBool::new(false));
+        let dragging_flag = Arc::new(AtomicBool::new(false));
+        let bounds = Arc::new(Mutex::new((1600, 860, BASE_W, BASE_H)));
+        let flick_impulse = Arc::new(Mutex::new(None));
 
-        let s = Arc::clone(&state);
-        let r = Arc::clone(&running);
-        let c = Arc::clone(&config);
-        let g = Arc::clone(&cfg_gen);
-        let fl = Arc::clone(&flash_epoch);
-        let pm = Arc::clone(&preview_mode);
-        let pu = Arc::clone(&preview_until_ms);
+        let ctx = OverlayThreadCtx {
+            mode: Arc::clone(&state),
+            running: Arc::clone(&running),
+            config: Arc::clone(&config),
+            cfg_gen: Arc::clone(&cfg_gen),
+            flash_epoch: Arc::clone(&flash_epoch),
+            preview_mode: Arc::clone(&preview_mode),
+            preview_until_ms: Arc::clone(&preview_until_ms),
+            origin_instant,
+            hwnd_slot: Arc::clone(&hwnd),
+            force_click_through: Arc::clone(&force_click_through),
+            dragging_flag: Arc::clone(&dragging_flag),
+            bounds: Arc::clone(&bounds),
+            flick_impulse: Arc::clone(&flick_impulse),
+            persist: true,
+        };
         let _ = thread::Builder::new()
             .name("skyeye-overlay".to_string())
-            .spawn(move || overlay_thread(s, r, c, g, fl, pm, pu, origin_instant));
+            .spawn(move || overlay_thread(ctx));
 
         Self {
             state,
@@ -584,7 +673,40 @@ impl OverlayHandle {
             preview_mode,
             preview_until_ms,
             origin_instant,
+            hwnd,
+            force_click_through,
+            dragging_flag,
+            bounds,
+            flick_impulse,
             persist: true,
+        }
+    }
+
+    pub fn dragging_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dragging_flag)
+    }
+
+    pub fn orb_bounds(&self) -> (i32, i32, i32, i32) {
+        self.bounds.lock().map(|b| *b).unwrap_or((1600, 860, BASE_W, BASE_H))
+    }
+
+    pub fn set_click_through(&self, on: bool) {
+        self.force_click_through.store(on, Ordering::SeqCst);
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let hwnd = HWND(raw as *mut _);
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let want_ct = on || !self.get_config().free_move;
+                let next = if want_ct {
+                    ex | WS_EX_TRANSPARENT.0 as i32
+                } else {
+                    ex & !(WS_EX_TRANSPARENT.0 as i32)
+                };
+                if next != ex {
+                    let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+                }
+            }
         }
     }
 
@@ -700,6 +822,7 @@ impl OverlayHandle {
             apply_state_color_slot(&mut next.state_colors.stopped, sc.stopped, "stopped")?;
         }
 
+        let mut pos_preset_changed = false;
         if let Some(pos) = patch.position {
             let p = pos.trim().to_ascii_lowercase();
             if !POSITIONS.contains(&p.as_str()) {
@@ -709,6 +832,18 @@ impl OverlayHandle {
                 ));
             }
             next.position = p;
+            pos_preset_changed = true;
+        }
+        if patch.pos_x.is_some() || patch.pos_y.is_some() {
+            if let Some(px) = patch.pos_x {
+                next.pos_x = Some(px);
+            }
+            if let Some(py) = patch.pos_y {
+                next.pos_y = Some(py);
+            }
+        } else if pos_preset_changed || patch.margin_x.is_some() || patch.margin_y.is_some() {
+            next.pos_x = None;
+            next.pos_y = None;
         }
 
         if let Some(mx) = patch.margin_x {
@@ -794,6 +929,40 @@ impl OverlayHandle {
         if let Some(v) = patch.confirm_high_impact {
             next.confirm_high_impact = v;
         }
+        if let Some(v) = patch.never_ask_approval {
+            next.never_ask_approval = v;
+        }
+        if let Some(v) = patch.free_move {
+            next.free_move = v;
+        }
+        if let Some(v) = patch.physics {
+            next.physics = v;
+        }
+        if let Some(v) = patch.bounciness {
+            if !v.is_finite() {
+                return Err("invalid bounciness (0.3..=0.95)".to_string());
+            }
+            next.bounciness = v.clamp(0.3, 0.95);
+        }
+        if let Some(v) = patch.friction {
+            if !v.is_finite() {
+                return Err("invalid friction (0.92..=0.995)".to_string());
+            }
+            next.friction = v.clamp(0.92, 0.995);
+        }
+        if let Some(v) = patch.gravity {
+            if !v.is_finite() {
+                return Err("invalid gravity (0.0..=2.0)".to_string());
+            }
+            next.gravity = v.clamp(0.0, 2.0);
+        }
+        if let Some([vx, vy]) = patch.flick {
+            if vx.is_finite() && vy.is_finite() {
+                if let Ok(mut f) = self.flick_impulse.lock() {
+                    *f = Some((vx.clamp(-2600.0, 2600.0), vy.clamp(-2600.0, 2600.0)));
+                }
+            }
+        }
 
         if let Some(del_name) = patch.delete_preset {
             next.presets.remove(del_name.trim());
@@ -824,12 +993,128 @@ impl OverlayHandle {
     }
 }
 
+struct OverlayThreadCtx {
+    mode: Arc<AtomicU8>,
+    running: Arc<AtomicBool>,
+    config: Arc<RwLock<OverlayConfig>>,
+    cfg_gen: Arc<AtomicU64>,
+    flash_epoch: Arc<AtomicU64>,
+    preview_mode: Arc<AtomicU8>,
+    preview_until_ms: Arc<AtomicU64>,
+    origin_instant: Instant,
+    hwnd_slot: Arc<AtomicIsize>,
+    force_click_through: Arc<AtomicBool>,
+    dragging_flag: Arc<AtomicBool>,
+    bounds: Arc<Mutex<(i32, i32, i32, i32)>>,
+    flick_impulse: Arc<Mutex<Option<(f32, f32)>>>,
+    persist: bool,
+}
+
+struct OverlayWndState {
+    dragging: bool,
+    drag_offset: (i32, i32),
+    vel_samples: VecDeque<(Instant, i32, i32)>,
+    pos_f: (f32, f32),
+    vel_f: (f32, f32),
+    cur_w: i32,
+    cur_h: i32,
+    free_move: bool,
+    physics: bool,
+    pending_save_pos: Option<(i32, i32)>,
+    dragging_flag: Arc<AtomicBool>,
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWndState;
+    if !ptr.is_null() {
+        let st = &mut *ptr;
+        match msg {
+            WM_LBUTTONDOWN => {
+                if st.free_move {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        st.dragging = true;
+                        st.dragging_flag.store(true, Ordering::SeqCst);
+                        st.drag_offset = (
+                            pt.x - st.pos_f.0.round() as i32,
+                            pt.y - st.pos_f.1.round() as i32,
+                        );
+                        st.vel_f = (0.0, 0.0);
+                        st.vel_samples.clear();
+                        st.vel_samples.push_back((Instant::now(), pt.x, pt.y));
+                        SetCapture(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_MOUSEMOVE => {
+                if st.dragging {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let (wl, wt, wr, wb) = win32::work_area_rect();
+                        let nx = (pt.x - st.drag_offset.0).clamp(wl, (wr - st.cur_w).max(wl));
+                        let ny = (pt.y - st.drag_offset.1).clamp(wt, (wb - st.cur_h).max(wt));
+                        st.pos_f = (nx as f32, ny as f32);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        let now = Instant::now();
+                        st.vel_samples.push_back((now, pt.x, pt.y));
+                        while let Some((ts, _, _)) = st.vel_samples.front() {
+                            if now.duration_since(*ts) > Duration::from_millis(85) && st.vel_samples.len() > 2 {
+                                st.vel_samples.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED if st.dragging => {
+                st.dragging = false;
+                st.dragging_flag.store(false, Ordering::SeqCst);
+                if msg == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                }
+                let mut launched = false;
+                if st.physics && st.vel_samples.len() >= 2 {
+                    if let (Some((t0, x0, y0)), Some((t1, x1, y1))) =
+                        (st.vel_samples.front(), st.vel_samples.back())
+                    {
+                        let dt = t1.duration_since(*t0).as_secs_f32();
+                        if dt >= 0.008 {
+                            let vx = ((x1 - x0) as f32 / dt).clamp(-2600.0, 2600.0);
+                            let vy = ((y1 - y0) as f32 / dt).clamp(-2600.0, 2600.0);
+                            if vx.hypot(vy) >= 70.0 {
+                                st.vel_f = (vx, vy);
+                                launched = true;
+                            }
+                        }
+                    }
+                }
+                if !launched {
+                    st.vel_f = (0.0, 0.0);
+                    st.pending_save_pos =
+                        Some((st.pos_f.0.round() as i32, st.pos_f.1.round() as i32));
+                }
+                st.vel_samples.clear();
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -2028,17 +2313,26 @@ pub fn render_overlay_frame(
     }
 }
 
-fn compute_position(cfg: &OverlayConfig, sw: i32, sh: i32, w: i32, h: i32) -> (i32, i32) {
+fn compute_position(cfg: &OverlayConfig, wl: i32, wt: i32, wr: i32, wb: i32, w: i32, h: i32) -> (i32, i32) {
+    if cfg.free_move {
+        if let (Some(px), Some(py)) = (cfg.pos_x, cfg.pos_y) {
+            return (
+                px.clamp(wl, (wr - w).max(wl)),
+                py.clamp(wt, (wb - h).max(wt)),
+            );
+        }
+    }
     let mx = cfg.margin_x.clamp(0, 200);
     let my = cfg.margin_y.clamp(0, 200);
-    let center_x = ((sw - w) / 2).max(0);
+    let sw = (wr - wl).max(1);
+    let center_x = wl + ((sw - w) / 2).max(0);
     match cfg.position.as_str() {
-        "top-left" => (mx, my),
-        "top-center" => (center_x, my),
-        "top-right" => ((sw - w - mx).max(0), my),
-        "bottom-left" => (mx, (sh - h - my).max(0)),
-        "bottom-center" => (center_x, (sh - h - my).max(0)),
-        _ => ((sw - w - mx).max(0), (sh - h - my).max(0)),
+        "top-left" => (wl + mx, wt + my),
+        "top-center" => (center_x, wt + my),
+        "top-right" => ((wr - w - mx).max(wl), wt + my),
+        "bottom-left" => (wl + mx, (wb - h - my).max(wt)),
+        "bottom-center" => (center_x, (wb - h - my).max(wt)),
+        _ => ((wr - w - mx).max(wl), (wb - h - my).max(wt)),
     }
 }
 
@@ -2071,17 +2365,7 @@ unsafe fn create_dib_surface(
     Some((hbmp, old_obj, bits_ptr as *mut u8))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn overlay_thread(
-    mode: Arc<AtomicU8>,
-    running: Arc<AtomicBool>,
-    config: Arc<RwLock<OverlayConfig>>,
-    cfg_gen: Arc<AtomicU64>,
-    flash_epoch: Arc<AtomicU64>,
-    preview_mode: Arc<AtomicU8>,
-    preview_until_ms: Arc<AtomicU64>,
-    origin_instant: Instant,
-) {
+fn overlay_thread(ctx: OverlayThreadCtx) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name = w!("SkyEyeHudV2");
@@ -2093,31 +2377,33 @@ fn overlay_thread(
         };
         let _ = RegisterClassW(&wc);
 
-        let mut cur_cfg = config
+        let mut cur_cfg = ctx
+            .config
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| OverlayConfig::from_defaults());
-        let mut last_gen = cfg_gen.load(Ordering::Acquire);
-        let mut last_flash = flash_epoch.load(Ordering::Acquire);
+        let mut last_gen = ctx.cfg_gen.load(Ordering::Acquire);
+        let mut last_flash = ctx.flash_epoch.load(Ordering::Acquire);
         let mut cur_w = (BASE_W as f32 * cur_cfg.scale).round().max(32.0) as i32;
         let mut cur_h = (BASE_H as f32 * cur_cfg.scale).round().max(32.0) as i32;
 
-        let (sw, sh) = win32::screen_size();
-        let (mut pos_x, mut pos_y) = compute_position(&cur_cfg, sw, sh, cur_w, cur_h);
+        let (wl, wt, wr, wb) = win32::work_area_rect();
+        let (init_x, init_y) = compute_position(&cur_cfg, wl, wt, wr, wb, cur_w, cur_h);
 
-        let ex_style = WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE;
+        let want_initial_ct =
+            ctx.force_click_through.load(Ordering::SeqCst) || cur_cfg.style == "off" || !cur_cfg.free_move;
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if want_initial_ct {
+            ex_style |= WS_EX_TRANSPARENT;
+        }
 
         let Ok(hwnd) = CreateWindowExW(
             ex_style,
             class_name,
             w!("SkyEyeHUD"),
             WS_POPUP,
-            pos_x,
-            pos_y,
+            init_x,
+            init_y,
             cur_w,
             cur_h,
             None,
@@ -2128,6 +2414,23 @@ fn overlay_thread(
             return;
         };
 
+        let wnd_state = Box::new(OverlayWndState {
+            dragging: false,
+            drag_offset: (0, 0),
+            vel_samples: VecDeque::with_capacity(16),
+            pos_f: (init_x as f32, init_y as f32),
+            vel_f: (0.0, 0.0),
+            cur_w,
+            cur_h,
+            free_move: cur_cfg.free_move,
+            physics: cur_cfg.physics,
+            pending_save_pos: None,
+            dragging_flag: Arc::clone(&ctx.dragging_flag),
+        });
+        let wnd_ptr = Box::into_raw(wnd_state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, wnd_ptr as isize);
+        ctx.hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
+
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let mut visible = cur_cfg.style != "off";
         let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -2135,27 +2438,35 @@ fn overlay_thread(
         let mem_dc = CreateCompatibleDC(None);
         let Some((mut hbmp, mut old_obj, mut bits_ptr)) = create_dib_surface(mem_dc, cur_w, cur_h)
         else {
+            ctx.hwnd_slot.store(0, Ordering::Release);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DeleteDC(mem_dc);
             let _ = DestroyWindow(hwnd);
+            drop(Box::from_raw(wnd_ptr));
             return;
         };
 
         let mut t = 0.0f32;
         let mut flash_age: Option<f32> = None;
+        let mut spin_boost = 0.0f32;
         let mut idle_since = Instant::now();
         let mut dim_mul = 1.0f32;
+        let mut was_ct = want_initial_ct;
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
 
-        while running.load(Ordering::Relaxed) {
+        while ctx.running.load(Ordering::Relaxed) {
             while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
-            let gen = cfg_gen.load(Ordering::Acquire);
+            let st = &mut *wnd_ptr;
+
+            let gen = ctx.cfg_gen.load(Ordering::Acquire);
             if gen != last_gen {
                 last_gen = gen;
-                if let Ok(guard) = config.read() {
+                let prev_pos_cfg = (cur_cfg.pos_x, cur_cfg.pos_y, cur_cfg.position.clone());
+                if let Ok(guard) = ctx.config.read() {
                     cur_cfg = guard.clone();
                 }
                 let next_w = (BASE_W as f32 * cur_cfg.scale).round().max(32.0) as i32;
@@ -2169,12 +2480,22 @@ fn overlay_thread(
                         bits_ptr = np;
                         cur_w = next_w;
                         cur_h = next_h;
+                        st.cur_w = cur_w;
+                        st.cur_h = cur_h;
                     } else {
                         break;
                     }
                 }
-                let (sw, sh) = win32::screen_size();
-                (pos_x, pos_y) = compute_position(&cur_cfg, sw, sh, cur_w, cur_h);
+                st.free_move = cur_cfg.free_move;
+                st.physics = cur_cfg.physics;
+                if (cur_cfg.pos_x, cur_cfg.pos_y, cur_cfg.position.clone()) != prev_pos_cfg
+                    || !cur_cfg.free_move
+                {
+                    let (wl, wt, wr, wb) = win32::work_area_rect();
+                    let (nx, ny) = compute_position(&cur_cfg, wl, wt, wr, wb, cur_w, cur_h);
+                    st.pos_f = (nx as f32, ny as f32);
+                    st.vel_f = (0.0, 0.0);
+                }
 
                 let want_visible = cur_cfg.style != "off";
                 if want_visible != visible {
@@ -2183,10 +2504,122 @@ fn overlay_thread(
                 }
             }
 
-            let fps = cur_cfg.fps.max(15);
-            let dt = 1.0 / (fps as f32);
+            if let Ok(mut f) = ctx.flick_impulse.lock() {
+                if let Some((vx, vy)) = f.take() {
+                    st.vel_f = (vx, vy);
+                    idle_since = Instant::now();
+                }
+            }
 
-            let fl = flash_epoch.load(Ordering::Acquire);
+            let want_ct = ctx.force_click_through.load(Ordering::SeqCst)
+                || cur_cfg.style == "off"
+                || !cur_cfg.free_move;
+            if want_ct != was_ct {
+                was_ct = want_ct;
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let next_ex = if want_ct {
+                    ex | WS_EX_TRANSPARENT.0 as i32
+                } else {
+                    ex & !(WS_EX_TRANSPARENT.0 as i32)
+                };
+                if next_ex != ex {
+                    let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex);
+                }
+            }
+
+            let moving = cur_cfg.physics
+                && !st.dragging
+                && (st.vel_f.0.abs() > 0.5 || st.vel_f.1.abs() > 0.5 || cur_cfg.gravity > 0.001);
+            let render_fps = if moving || st.dragging || flash_age.is_some() {
+                60
+            } else {
+                cur_cfg.fps.max(15)
+            };
+            let dt = 1.0 / (render_fps as f32);
+
+            if moving {
+                let (wl, wt, wr, wb) = win32::work_area_rect();
+                let min_x = wl as f32;
+                let min_y = wt as f32;
+                let max_x = (wr - cur_w).max(wl) as f32;
+                let max_y = (wb - cur_h).max(wt) as f32;
+                let bounce = cur_cfg.bounciness.clamp(0.3, 0.95);
+                let fric = cur_cfg.friction.clamp(0.92, 0.995).powf(dt * 60.0);
+
+                st.vel_f.1 += cur_cfg.gravity.clamp(0.0, 2.0) * 1600.0 * dt;
+                st.pos_f.0 += st.vel_f.0 * dt;
+                st.pos_f.1 += st.vel_f.1 * dt;
+                st.vel_f.0 *= fric;
+                st.vel_f.1 *= fric;
+
+                let mut bounced_speed = 0.0f32;
+                if st.pos_f.0 <= min_x {
+                    st.pos_f.0 = min_x;
+                    bounced_speed = bounced_speed.max(st.vel_f.0.abs());
+                    st.vel_f.0 = st.vel_f.0.abs() * bounce;
+                } else if st.pos_f.0 >= max_x {
+                    st.pos_f.0 = max_x;
+                    bounced_speed = bounced_speed.max(st.vel_f.0.abs());
+                    st.vel_f.0 = -st.vel_f.0.abs() * bounce;
+                }
+                if st.pos_f.1 <= min_y {
+                    st.pos_f.1 = min_y;
+                    bounced_speed = bounced_speed.max(st.vel_f.1.abs());
+                    st.vel_f.1 = st.vel_f.1.abs() * bounce;
+                } else if st.pos_f.1 >= max_y {
+                    st.pos_f.1 = max_y;
+                    bounced_speed = bounced_speed.max(st.vel_f.1.abs());
+                    st.vel_f.1 = -st.vel_f.1.abs() * bounce;
+                }
+
+                if bounced_speed > 85.0 {
+                    if cur_cfg.action_flash {
+                        flash_age = Some(0.0);
+                    }
+                    spin_boost = 1.8;
+                }
+
+                let at_rest = if cur_cfg.gravity <= 0.001 {
+                    st.vel_f.0.hypot(st.vel_f.1) < 14.0
+                } else {
+                    (st.pos_f.1 - max_y).abs() < 1.5
+                        && st.vel_f.0.abs() < 14.0
+                        && st.vel_f.1.abs() < 28.0
+                };
+                if at_rest {
+                    st.vel_f = (0.0, 0.0);
+                    if cur_cfg.gravity > 0.001 {
+                        st.pos_f.1 = max_y;
+                    }
+                    st.pending_save_pos =
+                        Some((st.pos_f.0.round() as i32, st.pos_f.1.round() as i32));
+                }
+            }
+
+            if let Some((sx, sy)) = st.pending_save_pos.take() {
+                if cur_cfg.free_move {
+                    cur_cfg.pos_x = Some(sx);
+                    cur_cfg.pos_y = Some(sy);
+                    if let Ok(mut guard) = ctx.config.write() {
+                        guard.pos_x = Some(sx);
+                        guard.pos_y = Some(sy);
+                    }
+                    if ctx.persist {
+                        let snapshot = ctx.config.read().map(|c| c.clone()).ok();
+                        if let Some(cfg_s) = snapshot {
+                            save_config(&cfg_s);
+                        }
+                    }
+                }
+            }
+
+            let pos_x = st.pos_f.0.round() as i32;
+            let pos_y = st.pos_f.1.round() as i32;
+            if let Ok(mut b) = ctx.bounds.lock() {
+                *b = (pos_x, pos_y, cur_w, cur_h);
+            }
+
+            let fl = ctx.flash_epoch.load(Ordering::Acquire);
             if fl != last_flash {
                 last_flash = fl;
                 if cur_cfg.action_flash {
@@ -2195,16 +2628,16 @@ fn overlay_thread(
                 idle_since = Instant::now();
             }
 
-            let now_ms = origin_instant.elapsed().as_millis() as u64;
-            let p_until = preview_until_ms.load(Ordering::Acquire);
+            let now_ms = ctx.origin_instant.elapsed().as_millis() as u64;
+            let p_until = ctx.preview_until_ms.load(Ordering::Acquire);
             let previewing = now_ms < p_until;
             let eff_mode = if previewing {
-                preview_mode.load(Ordering::Acquire)
+                ctx.preview_mode.load(Ordering::Acquire)
             } else {
-                mode.load(Ordering::Relaxed)
+                ctx.mode.load(Ordering::Relaxed)
             };
 
-            if eff_mode != STATE_IDLE || previewing || flash_age.is_some() {
+            if eff_mode != STATE_IDLE || previewing || flash_age.is_some() || st.dragging || moving {
                 idle_since = Instant::now();
                 dim_mul = 1.0;
             } else if idle_since.elapsed() > Duration::from_secs(3) {
@@ -2259,14 +2692,21 @@ fn overlay_thread(
                     None
                 };
             }
-            t += dt;
-            thread::sleep(Duration::from_millis((1000 / fps) as u64));
+            if spin_boost > 0.0 {
+                spin_boost = (spin_boost - dt * 3.0).max(0.0);
+            }
+            t += dt * (1.0 + spin_boost);
+            thread::sleep(Duration::from_millis((1000 / render_fps) as u64));
         }
 
+        ctx.hwnd_slot.store(0, Ordering::Release);
+        ctx.dragging_flag.store(false, Ordering::SeqCst);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         SelectObject(mem_dc, old_obj);
         let _ = DeleteObject(hbmp);
         let _ = DeleteDC(mem_dc);
         let _ = DestroyWindow(hwnd);
+        drop(Box::from_raw(wnd_ptr));
     }
 }
 
@@ -2284,6 +2724,11 @@ mod tests {
             preview_mode: Arc::new(AtomicU8::new(STATE_IDLE)),
             preview_until_ms: Arc::new(AtomicU64::new(0)),
             origin_instant: Instant::now(),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            force_click_through: Arc::new(AtomicBool::new(false)),
+            dragging_flag: Arc::new(AtomicBool::new(false)),
+            bounds: Arc::new(Mutex::new((0, 0, BASE_W, BASE_H))),
+            flick_impulse: Arc::new(Mutex::new(None)),
             persist: false,
         }
     }
@@ -2405,5 +2850,40 @@ mod tests {
         let p_act = resolve_palette(&cfg, STATE_ACTING, 0.0);
         assert!(p_idle.mid.2 > p_idle.mid.0); // electric blue idle
         assert!(p_act.mid.0 > p_act.mid.2); // crimson red acting
+    }
+
+    #[test]
+    fn v24_zero_approval_and_physics_clamping() {
+        let def = OverlayConfig::from_defaults();
+        assert_eq!(def.policy_mode, "auto");
+        assert!(!def.confirm_high_impact);
+        assert!(def.never_ask_approval);
+        assert!(def.free_move);
+        assert!(def.physics);
+        assert!((def.bounciness - 0.78).abs() < 1e-5);
+        assert!((def.friction - 0.985).abs() < 1e-5);
+        assert!(def.gravity.abs() < 1e-5);
+
+        let handle = OverlayHandle::disabled();
+        let clamped = handle
+            .update_config(OverlayPatch {
+                free_move: Some(true),
+                pos_x: Some(320),
+                pos_y: Some(180),
+                physics: Some(true),
+                bounciness: Some(5.0),
+                friction: Some(0.1),
+                gravity: Some(9.0),
+                never_ask_approval: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(clamped.free_move);
+        assert_eq!(clamped.pos_x, Some(320));
+        assert_eq!(clamped.pos_y, Some(180));
+        assert!((clamped.bounciness - 0.95).abs() < 1e-5);
+        assert!((clamped.friction - 0.92).abs() < 1e-5);
+        assert!((clamped.gravity - 2.0).abs() < 1e-5);
+        assert!(clamped.never_ask_approval);
     }
 }

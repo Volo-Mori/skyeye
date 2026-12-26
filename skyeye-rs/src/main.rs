@@ -4,6 +4,7 @@ mod capture;
 mod cli;
 mod confirm;
 mod esc;
+mod hud_card;
 mod journal;
 mod mcp;
 mod ocr;
@@ -33,6 +34,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::annotate::AnnotateHandle;
+use crate::hud_card::{HudCardHandle, HudRequest};
 use crate::journal::JournalHandle;
 use crate::overlay::{
     FPS_OPTIONS, OverlayHandle, OverlayPatch, POLICY_MODES, POSITIONS, REACTIVE_PRESETS, STYLES,
@@ -100,6 +102,7 @@ async fn security_guard(
     let is_studio_page = path == "/studio" && req.method() == axum::http::Method::GET;
     let is_studio_api = path == "/overlay"
         || path == "/overlay/preview"
+        || path == "/hud"
         || (path == "/journal" && req.method() == axum::http::Method::GET);
     let expected_origin = format!("http://127.0.0.1:{}", state.port);
 
@@ -449,6 +452,30 @@ async fn handle_studio() -> Response {
     resp
 }
 
+async fn handle_get_hud(State(state): State<Arc<AppState>>) -> Response {
+    let entries = state.hud_card.history();
+    json_resp(
+        StatusCode::OK,
+        json!({ "ok": true, "count": entries.len(), "cards": entries }),
+    )
+}
+
+async fn handle_post_hud(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let req: HudRequest = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": format!("invalid /hud payload: {e}") }),
+            );
+        }
+    };
+    match state.hud_card.apply(req) {
+        Ok(card) => json_resp(StatusCode::OK, json!({ "ok": true, "card": card })),
+        Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
+    }
+}
+
 async fn handle_get_overlay(State(state): State<Arc<AppState>>) -> Response {
     let cfg = state.overlay.get_config();
     json_resp(
@@ -602,16 +629,22 @@ async fn run_daemon(port: u16, no_overlay: bool) {
     } else {
         AnnotateHandle::spawn()
     };
+    let hud_card = if no_overlay {
+        HudCardHandle::disabled()
+    } else {
+        HudCardHandle::spawn(overlay.clone())
+    };
     let journal = JournalHandle::new();
-    let state = Arc::new(AppState::new(
+    let mut state_inner = AppState::new(
         port,
         token,
         (screen_w, screen_h),
         uia,
-        overlay.clone(),
-        annotate.clone(),
+        (overlay.clone(), annotate.clone(), hud_card.clone()),
         journal,
-    ));
+    );
+    state_inner.dragging_orb = overlay.dragging_flag();
+    let state = Arc::new(state_inner);
 
     let tray = if no_overlay {
         TrayHandle::disabled()
@@ -640,6 +673,12 @@ async fn run_daemon(port: u16, no_overlay: bool) {
             "/journal",
             get(handle_journal).route_layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/hud",
+            get(handle_get_hud)
+                .post(handle_post_hud)
+                .route_layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/say", post(handle_say))
         .route(
             "/overlay",
@@ -661,7 +700,7 @@ async fn run_daemon(port: u16, no_overlay: bool) {
         .with_state(Arc::clone(&state));
 
     println!(
-        "SkyEye Rust v2.3.0 listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
+        "SkyEye Rust v2.4.0 listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
         if no_overlay { "off" } else { "on" }
     );
 
@@ -678,6 +717,7 @@ async fn run_daemon(port: u16, no_overlay: bool) {
 
     esc_running.store(false, Ordering::Relaxed);
     tray.stop();
+    hud_card.stop();
     annotate.stop();
     overlay.stop();
 }

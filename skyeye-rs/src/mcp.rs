@@ -171,6 +171,24 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": { "limit": { "type": "integer" } }
             }
+        },
+        {
+            "name": "sky_hud",
+            "description": "Display a floating typewriter text card or animated vector diagram next to the orb (mode: text | diagram | clear).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string" },
+                    "title": { "type": "string" },
+                    "text": { "type": "string" },
+                    "diagram": { "type": "string" },
+                    "nodes": { "type": "array" },
+                    "edges": { "type": "array" },
+                    "color": { "type": "string" },
+                    "duration_ms": { "type": "integer" }
+                },
+                "required": ["mode"]
+            }
         }
     ])
 }
@@ -239,6 +257,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
             http_request("GET", &format!("/journal?limit={limit}"), None)
         }
+        "sky_hud" => http_request("POST", "/hud", Some(args)),
         _ => Err(format!("unknown tool: {name}")),
     }
 }

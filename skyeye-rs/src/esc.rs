@@ -59,7 +59,8 @@ pub fn spawn_esc_listener(state: Arc<AppState>, running: Arc<AtomicBool>) {
 
                 let acting = state.acting.load(Ordering::SeqCst);
                 let takeover_on = state.physical_takeover.load(Ordering::SeqCst);
-                if acting && takeover_on {
+                let dragging_orb = state.dragging_orb.load(Ordering::SeqCst);
+                if acting && takeover_on && !dragging_orb {
                     let cur_pt = win32::get_cursor_pos();
                     if !was_acting {
                         last_cursor = cur_pt;

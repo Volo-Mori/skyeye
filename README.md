@@ -1,23 +1,23 @@
-# SkyEye v2.3.0
+# SkyEye v2.4.0
 
 Fast, local, zero-API-key Windows desktop control daemon + MCP server + native CLI (**single native Rust `.exe`**) and optional `skyeye-sense` audio/replay MCP server (`sense/`).
 
-- **Zero Tkinter / zero C# / zero Python runtime required** for core desktop control, HUD Studio, or stdio MCP.
+- **Zero Tkinter / zero C# / zero Python runtime required** for core desktop control, Cockpit Studio, or stdio MCP.
 - **Hardened localhost API** on `127.0.0.1:17777` (Bearer auth, loopback `Host` allowlist, strict `Origin`/`Sec-Fetch-Site` CSRF blocking).
-- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with `IsPassword` redaction, batched `SendInput` + lossless Win11 Notepad `EM_REPLACESEL`, instant physical user takeover, target-anchored physical-only Confirm Pill, `/annotate` + auto click rings, loop guard, local JSONL audit journal, bright frosted-backdrop 8-style HUD + embedded **HUD Studio** (`/studio`), and native `doctor` / `mcp` / `connect` subcommands.
+- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with `IsPassword` redaction, batched `SendInput` + lossless Win11 Notepad `EM_REPLACESEL`, **zero-prompt `auto` execution by default** (`never_ask_approval: true`), free-floating draggable orb with **60 FPS 2D bounce physics** (click-through automatically restored during `/act`), native floating **typewriter text & vector diagram HUD cards** (`POST /hud`, `sky_hud`), instant physical user takeover, `/annotate` + auto click rings, loop guard, local JSONL audit journal, redesigned dark **Cockpit Studio** (`/studio`), and native `doctor` / `mcp` / `connect` subcommands.
 
 ## Benchmarks: v1.0.0 (Python + C#) vs v2.0.0 (Native Rust)
 
 | Metric | v1.0.0 (Python + FastUIA) | v2.0.0 (`skyeye.exe`) | Improvement |
 |---|---:|---:|---:|
-| Core test suite (16 tests) | `3.03 s` | **`0.64 s`** | **4.7× faster** |
+| Core test suite (20 tests) | `3.03 s` (16 tests) | **`1.09 s`** | native Rust (20/20 pass) |
 | `/status` (keep-alive) | `0.34 ms` | **`0.25 ms`** | 1.4× faster |
 | `/act` no-op (keep-alive) | `0.31 ms` | **`0.18 ms`** | **1.7× faster** |
 | `/windows` | `1.19 ms` | **`0.38 ms`** | **3.1× faster** |
 | `/ui` warm (avg) | `30.1 ms` | **`24.7 ms`** | 1.2× faster |
 | `/frame` (`BitBlt` + JPEG 1280w) | — | **`43.0 ms`** | native Rust |
 | `/ocr` (WinRT OCR) | `~93 ms` (Python) | **`118.4 ms`** | native Rust (in-daemon) |
-| Core binary size | Python + `.NET` + `FastUIA.exe` | **`2.14 MB`** (v2.2.0 w/ HUD Studio + tray) | single `.exe` |
+| Core binary size | Python + `.NET` + `FastUIA.exe` | **`2.70 MB`** (v2.4.0 w/ Cockpit Studio + HUD Cards + 2D Physics) | single `.exe` |
 
 *Pure-RAM 30 FPS replay (`sense/`): `~151 ms` encode via `ddagrab` + `h264_nvenc` + WASAPI loopback audio.*
 
@@ -40,12 +40,12 @@ cargo build --release
 .\target\release\skyeye.exe
 ```
 
-### Native CLI & MCP Subcommands (v2.3.0)
+### Native CLI & MCP Subcommands (v2.4.0)
 ```powershell
-.\skyeye.exe                          # start daemon with HUD, annotations & tray
+.\skyeye.exe                          # start daemon with draggable physics orb, HUD cards & tray
 .\skyeye.exe --no-overlay             # start daemon headless
 .\skyeye.exe doctor --json            # run DPI, UIA8 COM, WinRT OCR, BitBlt & port checks
-.\skyeye.exe mcp                      # native Rust stdio JSON-RPC 2.0 MCP server
+.\skyeye.exe mcp                      # native Rust stdio JSON-RPC 2.0 MCP server (10 tools incl. sky_hud)
 .\skyeye.exe connect antigravity      # merge skyeye MCP into Antigravity (or claude-code / cursor / codex; add --dry-run to preview)
 ```
 
@@ -89,18 +89,28 @@ Add to your MCP client config:
 }
 ```
 
-## Safety, Policy & Audit Journal (v2.3.0)
-- **Instant Physical Takeover (`physical_takeover: true`):** Moving the physical mouse >30 px or pressing a physical key during `/act` immediately aborts the batch, releases held modifier keys (`Ctrl`/`Alt`/`Shift`/`Win`), sets status `paused_by_user`, and flashes amber.
-- **Policy Modes (`auto` / `guide` / `confirm`) & Confirm Pill:**
-  - `guide` (`dry_run`) validates targets and draws `/annotate` boxes without injecting input.
-  - `confirm` (or `confirm_high_impact: true` for `launch`, `close_window`, `Alt+F4`) renders a target-anchored native Confirm Pill (`WDA_EXCLUDEFROMCAPTURE`, 10s fail-closed countdown) that accepts **physical hardware input only** (`LLKHF_INJECTED` / `LLMHF_INJECTED` blocked).
+## Safety, Policy & Audit Journal (v2.4.0)
+- **Zero Approval Prompts by Default (`never_ask_approval: true`, `policy_mode: "auto"`, `confirm_high_impact: false`):** Automation executes immediately without blocking Confirm Pills unless explicitly enabled by the user.
+- **Instant Physical Takeover (`physical_takeover: true`):** Moving the physical mouse >30 px or pressing a physical key during `/act` immediately aborts the batch, releases held modifier keys (`Ctrl`/`Alt`/`Shift`/`Win`), sets status `paused_by_user`, and flashes amber (automatically ignored while dragging the orb itself).
+- **Optional Policy Modes (`auto` / `guide` / `confirm`):** When `never_ask_approval` is disabled, `guide` (`dry_run`) draws `/annotate` boxes without injecting input and `confirm` renders a target-anchored native Confirm Pill (`WDA_EXCLUDEFROMCAPTURE`, 10s fail-closed countdown) that accepts **physical hardware input only** (`LLKHF_INJECTED` / `LLMHF_INJECTED` blocked).
 - **Loop Guard & Password Redaction:** 3 consecutive identical side-effect ops within 10s with <0.25% frame delta trip `loop_guard_triggered: true`; `IsPassword` UIA elements are redacted to `"[REDACTED]"`.
 - **Local JSONL Audit Journal (`GET /journal`):** Appends redacted step logs to `%LOCALAPPDATA%\SkyEye\journal\YYYY-MM-DD.jsonl` (rotated at 5 MB) and streams them to Studio's **Activity Log** tab.
 - **On-Screen Annotations (`POST /annotate`) & Click Rings (`click_rings: true`):** Click-through neon bounding boxes + 450 ms expanding click rings, invisible to screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
-## Customizable HUD, Embedded Studio & `/overlay` API (v2.3.0)
+## Draggable Physics Orb, Floating HUD Cards & Cockpit Studio (v2.4.0)
 
-SkyEye's click-through HUD (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`, invisible to screenshots/recordings) is customizable live with zero restart, and persists all settings and named presets to `%LOCALAPPDATA%\SkyEye\ui.json` (auto-created with defaults if missing, 64 KiB read guard, atomic writes).
+SkyEye's frosted-backdrop orb (`WDA_EXCLUDEFROMCAPTURE`, invisible to screenshots/recordings) is customizable live with zero restart, and persists all settings and named presets to `%LOCALAPPDATA%\SkyEye\ui.json` (auto-created with defaults if missing, 64 KiB read guard, atomic writes).
+
+### Free-Floating Draggable Orb & 60 FPS 2D Bounce Physics
+- **Drag & Throw (`free_move: true`, `physics: true`):** While idle, left-click and drag the orb anywhere (`pos_x`, `pos_y` saved automatically), or flick it to launch across the monitor with elastic screen-edge bounce shockwaves + spin boost (`bounciness`: `0.3..=0.95`, `friction`: `0.92..=0.995`, `gravity`: `0.0..=2.0`, quick corner snap presets, or `flick: [vx, vy]`).
+- **Automation-Safe Click-Through:** `WS_EX_TRANSPARENT` is automatically re-applied to both the orb and HUD card during `/act` batches so automation clicks never hit SkyEye's own windows.
+
+### Native Floating HUD Cards (`POST /hud`, `GET /hud`, MCP `sky_hud`)
+- Pop-out frosted glass panels anchored beside the orb's live `(x, y)` coordinates (auto-flipping inside screen work area bounds, right-click to dismiss, `WDA_EXCLUDEFROMCAPTURE`):
+  - **`mode: "text"`** — Live typewriter text rendering with word-wrap and clean auto-fade (`duration_ms`).
+  - **`mode: "diagram"`** — Animated native ARGB vector flowcharts from structured `{nodes, edges}` or arrow syntax (`"User -> SkyEye -> Win32 UIA -> Notepad"` or multi-line `A -> B`).
+  - **`mode: "clear"`** — Dismisses the floating card immediately.
+  - All `POST /hud` payloads mirror live into Studio's **HUD Output & Diagrams** feed with interactive SVG rendering and 1-click Copy.
 
 ### 8 Native Overlay Styles (`style`)
 | Style | Description |
@@ -128,9 +138,10 @@ SkyEye's click-through HUD (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`, invi
 - **Animation & FX:** `fps` (`15 | 30 | 60`), `speed` (`0.2..=3.0`), `acting_speed_boost` (`1.0..=5.0`, default `2.5`), `glow` (`0.0..=2.0`), `backdrop` (`true` default dark frosted disc), `click_rings` (`true`), `breathing`, `show_ticks`, `show_bar`, `rgb_cycle`, `action_flash`, and `idle_dim` (`0.1..=1.0`, default `0.90`).
 - **Position & Sizing:** `position` (`top-right`, `top-left`, `top-center`, `bottom-right`, `bottom-left`, `bottom-center`), `margin_x` / `margin_y` (`0..=200` px), `scale` (`0.6`–`1.5`), `opacity` (`0.2`–`1.0`), plus named `presets` (`save_preset`, `load_preset`, `delete_preset`, `reset`).
 
-### Embedded Live HUD Studio (`GET /studio`) & Tray Menu
+### Embedded Live Cockpit Studio (`GET /studio`) & Tray Menu
 - **Right-click the SkyEye system tray icon** and click **Open HUD Studio...** (opens `http://127.0.0.1:17777/studio#<bearer_token>` in your default browser), or switch **Style**, **Reactive Mode**, **Theme**, **Position**, **Scale**, **Opacity**, **Pause/Resume**, or **Quit** directly from the tray.
-- **Security:** `/act`, `/ui`, `/frame`, `/ocr`, `/launch`, `/stop`, and `/status` continue to block **any** `Origin` or `Sec-Fetch-Site` header (`403`). Exact `Origin: http://127.0.0.1:<port>` (`Sec-Fetch-Site: same-origin`) is permitted **only** on `GET/POST /overlay` and `POST /overlay/preview`, and still requires a valid constant-time Bearer token (`401`) with a 16 KiB body cap.
+- Includes a **Live Interactive Canvas Preview**, **2D Physics** controls + **Launch Random Flick**, **Zero Prompts** toggle, **Test Text / Test Diagram / Clear Card** buttons, **HUD Output & Diagrams** SVG feed, and **Activity Log** JSONL viewer.
+- **Security:** `/act`, `/ui`, `/frame`, `/ocr`, `/launch`, `/stop`, and `/status` continue to block **any** `Origin` or `Sec-Fetch-Site` header (`403`). Exact `Origin: http://127.0.0.1:<port>` (`Sec-Fetch-Site: same-origin`) is permitted **only** on `/overlay`, `/overlay/preview`, `/hud`, and `/journal`, and always requires a valid constant-time Bearer token (`401`).
 
 ### `/overlay` HTTP Endpoints (Bearer Auth Required)
 - **`GET /overlay`** — Returns `config` plus supported `styles`, `themes`, `reactive_presets`, `positions`, `fps_options`, and parameter ranges.
@@ -139,9 +150,10 @@ SkyEye's click-through HUD (`WS_EX_TRANSPARENT` + `WDA_EXCLUDEFROMCAPTURE`, invi
 
 ## Architecture
 ### Native Rust Core (`skyeye-rs/`)
-- `src/main.rs` — Hardened `axum` HTTP/1.1 server (`127.0.0.1:17777`) + CLI dispatch (`doctor`, `mcp`, `connect`), `/status`, `/studio`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/annotate`, `/journal`, `/say`, `/overlay`, `/overlay/preview`, `/pause`, `/resume`, `/stop`.
-- `src/studio.html` — Embedded zero-dep dark-mode **HUD Studio** + **Activity Log** tab served at `/studio`.
-- `src/overlay.rs` — Frosted-backdrop click-through HUD (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`) with 8 styles, 6 themes, 5 reactive presets, per-state `#RRGGBB` overrides, shockwave flash, and atomic `ui.json` persistence.
+- `src/main.rs` — Hardened `axum` HTTP/1.1 server (`127.0.0.1:17777`) + CLI dispatch (`doctor`, `mcp`, `connect`), `/status`, `/studio`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/annotate`, `/hud`, `/journal`, `/say`, `/overlay`, `/overlay/preview`, `/pause`, `/resume`, `/stop`.
+- `src/studio.html` — Embedded zero-dep dark **Cockpit Studio** with Live Canvas Preview, 2D Physics controls, **HUD Output & Diagrams** SVG feed, and **Activity Log** tab served at `/studio`.
+- `src/overlay.rs` — Frosted-backdrop draggable 2D physics orb (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`, click-through during `/act`) with 8 styles, 6 themes, 5 reactive presets, per-state `#RRGGBB` overrides, bounce shockwaves, and atomic `ui.json` persistence.
+- `src/hud_card.rs` — Orb-anchored native floating HUD card rendering live typewriter text and animated vector diagrams (`POST /hud`, `GET /hud`, `sky_hud`).
 - `src/annotate.rs` — Click-through `WDA_EXCLUDEFROMCAPTURE` annotation boxes (`/annotate`) and 450 ms expanding click rings.
 - `src/confirm.rs` — Target-anchored native Confirm Pill blocking synthetic/injected input via temporary low-level hooks.
 - `src/policy.rs` — Loop guard, high-impact classification, and action summaries.

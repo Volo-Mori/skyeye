@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
 
 use crate::annotate::AnnotateHandle;
+use crate::hud_card::HudCardHandle;
 use crate::journal::JournalHandle;
 use crate::overlay::OverlayHandle;
 use crate::policy::LoopGuard;
@@ -16,9 +17,11 @@ pub struct AppState {
     pub paused: AtomicBool,
     pub pause_reason: Mutex<String>,
     pub acting: AtomicBool,
+    pub dragging_orb: Arc<AtomicBool>,
     pub physical_takeover: AtomicBool,
     pub policy_mode: Mutex<String>,
     pub confirm_high_impact: AtomicBool,
+    pub never_ask_approval: AtomicBool,
     pub frame_seq: AtomicU64,
     pub screen_w: i32,
     pub screen_h: i32,
@@ -29,6 +32,7 @@ pub struct AppState {
     pub uia: UiaHandle,
     pub overlay: OverlayHandle,
     pub annotate: AnnotateHandle,
+    pub hud_card: HudCardHandle,
     pub journal: JournalHandle,
     pub loop_guard: Mutex<LoopGuard>,
     pub uia_engine: String,
@@ -41,11 +45,11 @@ impl AppState {
         auth_token: String,
         screen: (i32, i32),
         uia: UiaHandle,
-        overlay: OverlayHandle,
-        annotate: AnnotateHandle,
+        ui_handles: (OverlayHandle, AnnotateHandle, HudCardHandle),
         journal: JournalHandle,
     ) -> Self {
         let (screen_w, screen_h) = screen;
+        let (overlay, annotate, hud_card) = ui_handles;
         let cfg = overlay.get_config();
         Self {
             port,
@@ -53,9 +57,11 @@ impl AppState {
             paused: AtomicBool::new(false),
             pause_reason: Mutex::new(String::new()),
             acting: AtomicBool::new(false),
+            dragging_orb: Arc::new(AtomicBool::new(false)),
             physical_takeover: AtomicBool::new(cfg.physical_takeover),
             policy_mode: Mutex::new(cfg.policy_mode.clone()),
             confirm_high_impact: AtomicBool::new(cfg.confirm_high_impact),
+            never_ask_approval: AtomicBool::new(cfg.never_ask_approval),
             frame_seq: AtomicU64::new(0),
             screen_w,
             screen_h,
@@ -66,6 +72,7 @@ impl AppState {
             uia,
             overlay,
             annotate,
+            hud_card,
             journal,
             loop_guard: Mutex::new(LoopGuard::new()),
             uia_engine: "rust-uia8-v2".to_string(),
@@ -86,6 +93,8 @@ impl AppState {
             .store(cfg.physical_takeover, Ordering::SeqCst);
         self.confirm_high_impact
             .store(cfg.confirm_high_impact, Ordering::SeqCst);
+        self.never_ask_approval
+            .store(cfg.never_ask_approval, Ordering::SeqCst);
         if let Ok(mut pm) = self.policy_mode.lock() {
             *pm = cfg.policy_mode;
         }
@@ -137,6 +146,7 @@ impl AppState {
             "physical_takeover": self.physical_takeover.load(Ordering::SeqCst),
             "policy_mode": self.get_policy_mode(),
             "confirm_high_impact": self.confirm_high_impact.load(Ordering::SeqCst),
+            "never_ask_approval": self.never_ask_approval.load(Ordering::SeqCst),
             "fps": 0.0,
             "capture_mode": "on_demand",
             "frame_seq": self.frame_seq.load(Ordering::SeqCst),

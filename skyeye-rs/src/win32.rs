@@ -27,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetTopWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, WM_CLOSE, WM_NULL, WS_EX_TOOLWINDOW,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, WM_CLOSE, WM_NULL,
+    WS_EX_TOOLWINDOW,
 };
 
 static SELF_ELEVATED: AtomicBool = AtomicBool::new(false);
@@ -85,6 +86,21 @@ pub fn screen_size() -> (i32, i32) {
         let w = GetSystemMetrics(SM_CXSCREEN).max(1);
         let h = GetSystemMetrics(SM_CYSCREEN).max(1);
         (w, h)
+    }
+}
+
+pub fn work_area_rect() -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut rc = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut rc as *mut RECT).cast()), Default::default()).is_ok() {
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            if w > 100 && h > 100 {
+                return (rc.left, rc.top, rc.right, rc.bottom);
+            }
+        }
+        let (sw, sh) = screen_size();
+        (0, 0, sw, sh)
     }
 }
 
