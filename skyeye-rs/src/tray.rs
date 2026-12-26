@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::overlay::{OverlayPatch, POSITIONS, REACTIVE_PRESETS, STYLES, THEMES};
+use crate::overlay::{OverlayPatch, POLICY_MODES, POSITIONS, REACTIVE_PRESETS, STYLES, THEMES};
 use crate::state::AppState;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -32,10 +32,12 @@ const WM_CLOSE_TRAY: u32 = WM_APP + 2;
 const CMD_OPEN_STUDIO: u32 = 900;
 const CMD_STYLE_BASE: u32 = 1000;
 const CMD_REACTIVE_BASE: u32 = 1050;
+const CMD_POLICY_BASE: u32 = 1075;
 const CMD_THEME_BASE: u32 = 1100;
 const CMD_POS_BASE: u32 = 1200;
 const CMD_SCALE_BASE: u32 = 1300;
 const CMD_OPACITY_BASE: u32 = 1400;
+const CMD_TOGGLE_HIGH_IMPACT: u32 = 1500;
 const CMD_TOGGLE_PAUSE: u32 = 1501;
 const CMD_QUIT: u32 = 1502;
 
@@ -201,13 +203,21 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         let _ = DestroyMenu(root);
         return;
     };
+    let Ok(policy_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(reactive_menu);
+        let _ = DestroyMenu(style_menu);
+        let _ = DestroyMenu(root);
+        return;
+    };
     let Ok(theme_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(policy_menu);
         let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(root);
         return;
     };
     let Ok(pos_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(policy_menu);
         let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(theme_menu);
@@ -215,6 +225,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         return;
     };
     let Ok(scale_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(policy_menu);
         let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(theme_menu);
@@ -223,6 +234,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
         return;
     };
     let Ok(opacity_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(policy_menu);
         let _ = DestroyMenu(reactive_menu);
         let _ = DestroyMenu(style_menu);
         let _ = DestroyMenu(theme_menu);
@@ -264,6 +276,21 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
             CMD_REACTIVE_BASE + idx as u32,
             label,
             cfg.reactive_preset == *rp,
+        );
+    }
+
+    for (idx, pm) in POLICY_MODES.iter().enumerate() {
+        let label = match *pm {
+            "auto" => "Auto (Execute)",
+            "guide" => "Guide (Dry-Run Highlights)",
+            "confirm" => "Confirm (Pill Approval)",
+            _ => pm,
+        };
+        append_checked_item(
+            policy_menu,
+            CMD_POLICY_BASE + idx as u32,
+            label,
+            cfg.policy_mode == *pm,
         );
     }
 
@@ -322,11 +349,18 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
     let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(root, MF_POPUP, style_menu.0 as usize, w!("Style"));
     let _ = AppendMenuW(root, MF_POPUP, reactive_menu.0 as usize, w!("Reactive Mode"));
+    let _ = AppendMenuW(root, MF_POPUP, policy_menu.0 as usize, w!("Policy Mode"));
     let _ = AppendMenuW(root, MF_POPUP, theme_menu.0 as usize, w!("Theme"));
     let _ = AppendMenuW(root, MF_POPUP, pos_menu.0 as usize, w!("Position"));
     let _ = AppendMenuW(root, MF_POPUP, scale_menu.0 as usize, w!("Scale"));
     let _ = AppendMenuW(root, MF_POPUP, opacity_menu.0 as usize, w!("Opacity"));
     let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+    append_checked_item(
+        root,
+        CMD_TOGGLE_HIGH_IMPACT,
+        "Confirm High-Impact",
+        cfg.confirm_high_impact,
+    );
     append_checked_item(
         root,
         CMD_TOGGLE_PAUSE,
@@ -381,6 +415,20 @@ fn handle_menu_command(cmd: u32, state: &Arc<AppState>) {
             reactive_preset: Some(rp.to_string()),
             ..Default::default()
         });
+    } else if (CMD_POLICY_BASE..CMD_POLICY_BASE + POLICY_MODES.len() as u32).contains(&cmd) {
+        let pm = POLICY_MODES[(cmd - CMD_POLICY_BASE) as usize];
+        let _ = state.overlay.update_config(OverlayPatch {
+            policy_mode: Some(pm.to_string()),
+            ..Default::default()
+        });
+        state.sync_overlay_policy();
+    } else if cmd == CMD_TOGGLE_HIGH_IMPACT {
+        let cur = state.overlay.get_config().confirm_high_impact;
+        let _ = state.overlay.update_config(OverlayPatch {
+            confirm_high_impact: Some(!cur),
+            ..Default::default()
+        });
+        state.sync_overlay_policy();
     } else if (CMD_THEME_BASE..CMD_THEME_BASE + THEMES.len() as u32).contains(&cmd) {
         let th = THEMES[(cmd - CMD_THEME_BASE) as usize];
         let _ = state.overlay.update_config(OverlayPatch {

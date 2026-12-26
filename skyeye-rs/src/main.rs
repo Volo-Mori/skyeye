@@ -1,8 +1,14 @@
 mod actions;
+mod annotate;
 mod capture;
+mod cli;
+mod confirm;
 mod esc;
+mod journal;
+mod mcp;
 mod ocr;
 mod overlay;
+mod policy;
 mod state;
 mod tray;
 mod uia;
@@ -26,8 +32,11 @@ use rand::RngCore;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+use crate::annotate::AnnotateHandle;
+use crate::journal::JournalHandle;
 use crate::overlay::{
-    FPS_OPTIONS, OverlayHandle, OverlayPatch, POSITIONS, REACTIVE_PRESETS, STYLES, THEMES,
+    FPS_OPTIONS, OverlayHandle, OverlayPatch, POLICY_MODES, POSITIONS, REACTIVE_PRESETS, STYLES,
+    THEMES,
 };
 use crate::state::AppState;
 use crate::tray::TrayHandle;
@@ -89,7 +98,9 @@ async fn security_guard(
     }
 
     let is_studio_page = path == "/studio" && req.method() == axum::http::Method::GET;
-    let is_overlay_api = path == "/overlay" || path == "/overlay/preview";
+    let is_studio_api = path == "/overlay"
+        || path == "/overlay/preview"
+        || (path == "/journal" && req.method() == axum::http::Method::GET);
     let expected_origin = format!("http://127.0.0.1:{}", state.port);
 
     if is_studio_page {
@@ -104,7 +115,7 @@ async fn security_guard(
         return next.run(req).await;
     }
 
-    if is_overlay_api {
+    if is_studio_api {
         if let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
             if orig != expected_origin {
                 return reject_with_drain(req, StatusCode::FORBIDDEN, "forbidden origin").await;
@@ -362,8 +373,52 @@ async fn handle_act(State(state): State<Arc<AppState>>, Json(body): Json<Value>)
         .and_then(|v| v.as_i64())
         .map(|v| v as isize)
         .unwrap_or(0);
-    let res = actions::run_actions(&state, &actions, default_window, default_hwnd).await;
+    let policy_override = body.get("policy_mode").and_then(|v| v.as_str());
+    let res =
+        actions::run_actions(&state, &actions, default_window, default_hwnd, policy_override).await;
     json_resp(StatusCode::OK, res)
+}
+
+async fn handle_annotate(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let w = body.get("w").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+    let h = body.get("h").and_then(|v| v.as_i64()).unwrap_or(40) as i32;
+    let label = body
+        .get("label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let color = body
+        .get("color")
+        .and_then(|v| v.as_str())
+        .unwrap_or("#22D3EE");
+    let duration_ms = body
+        .get("duration_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2000);
+    let (id, dur) = state
+        .annotate
+        .add_box([x, y, w, h], label, color, duration_ms);
+    json_resp(
+        StatusCode::OK,
+        json!({ "ok": true, "id": id, "duration_ms": dur }),
+    )
+}
+
+async fn handle_journal(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    let entries = state.journal.read_recent(limit);
+    json_resp(
+        StatusCode::OK,
+        json!({ "ok": true, "count": entries.len(), "entries": entries }),
+    )
 }
 
 async fn handle_say(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
@@ -404,6 +459,7 @@ async fn handle_get_overlay(State(state): State<Arc<AppState>>) -> Response {
             "styles": STYLES,
             "themes": THEMES,
             "reactive_presets": REACTIVE_PRESETS,
+            "policy_modes": POLICY_MODES,
             "positions": POSITIONS,
             "fps_options": FPS_OPTIONS,
             "scale_range": [0.6, 1.5],
@@ -427,7 +483,10 @@ async fn handle_post_overlay(State(state): State<Arc<AppState>>, Json(body): Jso
         }
     };
     match state.overlay.update_config(patch) {
-        Ok(cfg) => json_resp(StatusCode::OK, json!({ "ok": true, "config": cfg })),
+        Ok(cfg) => {
+            state.sync_overlay_policy();
+            json_resp(StatusCode::OK, json!({ "ok": true, "config": cfg }))
+        }
         Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
     }
 }
@@ -480,9 +539,26 @@ async fn handle_stop(State(state): State<Arc<AppState>>) -> Response {
     resp
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(sub) = args.get(1).map(|s| s.as_str()) {
+        match sub {
+            "doctor" => {
+                let as_json = args.iter().any(|a| a == "--json");
+                std::process::exit(cli::run_doctor(as_json));
+            }
+            "mcp" => {
+                std::process::exit(mcp::run_mcp_stdio());
+            }
+            "connect" => {
+                let target = args.get(2).map(|s| s.as_str()).unwrap_or("");
+                let dry_run = args.iter().any(|a| a == "--dry-run");
+                std::process::exit(cli::run_connect(target, dry_run));
+            }
+            _ => {}
+        }
+    }
+
     let mut port = DEFAULT_PORT;
     let mut no_overlay = false;
     let mut i = 1;
@@ -498,6 +574,14 @@ async fn main() {
         i += 1;
     }
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    rt.block_on(run_daemon(port, no_overlay));
+}
+
+async fn run_daemon(port: u16, no_overlay: bool) {
     // Bind TCP socket & write bearer token immediately before spawning COM/overlay/esc threads
     let token = init_auth_token();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -513,7 +597,21 @@ async fn main() {
     } else {
         OverlayHandle::spawn()
     };
-    let state = Arc::new(AppState::new(port, token, screen_w, screen_h, uia, overlay.clone()));
+    let annotate = if no_overlay {
+        AnnotateHandle::disabled()
+    } else {
+        AnnotateHandle::spawn()
+    };
+    let journal = JournalHandle::new();
+    let state = Arc::new(AppState::new(
+        port,
+        token,
+        (screen_w, screen_h),
+        uia,
+        overlay.clone(),
+        annotate.clone(),
+        journal,
+    ));
 
     let tray = if no_overlay {
         TrayHandle::disabled()
@@ -534,6 +632,14 @@ async fn main() {
         .route("/launch", post(handle_launch))
         .route("/wait_change", post(handle_wait_change))
         .route("/act", post(handle_act))
+        .route(
+            "/annotate",
+            post(handle_annotate).route_layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/journal",
+            get(handle_journal).route_layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/say", post(handle_say))
         .route(
             "/overlay",
@@ -555,7 +661,7 @@ async fn main() {
         .with_state(Arc::clone(&state));
 
     println!(
-        "SkyEye Rust v2.2.0 listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
+        "SkyEye Rust v2.3.0 listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
         if no_overlay { "off" } else { "on" }
     );
 
@@ -572,5 +678,6 @@ async fn main() {
 
     esc_running.store(false, Ordering::Relaxed);
     tray.stop();
+    annotate.stop();
     overlay.stop();
 }

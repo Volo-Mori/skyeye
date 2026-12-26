@@ -4,6 +4,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::confirm;
+use crate::journal::JournalEntry;
+use crate::overlay::normalize_policy_mode;
+use crate::policy::{
+    action_target_signature, human_action_summary, is_high_impact_op, is_side_effect_op,
+};
 use crate::state::AppState;
 use crate::win32;
 
@@ -42,7 +48,57 @@ pub fn launch_app(app: &str, args: &[String]) -> Value {
     }
 }
 
-pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &str, default_hwnd: isize) -> Value {
+async fn resolve_target_rect(
+    state: &AppState,
+    op: &str,
+    act: &Value,
+    act_win: &str,
+    act_hwnd: isize,
+) -> (i32, i32, i32, i32) {
+    match op {
+        "click" | "double_click" | "right_click" | "move" => {
+            let x = act.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let y = act.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            (x - 24, y - 24, 48, 48)
+        }
+        "click_id" => {
+            let elem_ref = act
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| act.get("id").and_then(|v| v.as_u64()).map(|n| n.to_string()))
+                .unwrap_or_default();
+            if let Some(r) = state.uia.resolve_ref(elem_ref).await {
+                return r;
+            }
+            (state.screen_w / 2 - 40, state.screen_h / 2 - 20, 80, 40)
+        }
+        "focus_window" | "close_window" => {
+            let hwnd = if act_hwnd != 0 {
+                act_hwnd
+            } else if !act_win.is_empty() {
+                win32::find_window_by_title(act_win)
+                    .map(|w| w.hwnd)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(r) = win32::window_rect(hwnd) {
+                return r;
+            }
+            (state.screen_w / 2 - 120, state.screen_h / 2 - 60, 240, 120)
+        }
+        _ => (state.screen_w / 2 - 80, state.screen_h / 2 - 30, 160, 60),
+    }
+}
+
+pub async fn run_actions(
+    state: &AppState,
+    actions: &[Value],
+    default_window: &str,
+    default_hwnd: isize,
+    policy_override: Option<&str>,
+) -> Value {
     if state.paused.load(Ordering::SeqCst) {
         let reason = state
             .pause_reason
@@ -57,12 +113,18 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
         });
     }
 
+    let policy_mode = policy_override
+        .and_then(normalize_policy_mode)
+        .map(str::to_string)
+        .unwrap_or_else(|| state.get_policy_mode());
+
     state.acting.store(true, Ordering::SeqCst);
     state.overlay.set_mode("acting");
     state.overlay.trigger_flash();
     let t_batch = Instant::now();
     let mut executed = 0usize;
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
+    let mut loop_guard_triggered = false;
 
     for (idx, act) in actions.iter().enumerate() {
         if state.paused.load(Ordering::SeqCst) {
@@ -90,6 +152,111 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
             .and_then(|v| v.as_i64())
             .map(|v| v as isize)
             .unwrap_or(default_hwnd);
+
+        let target_sig = action_target_signature(&op, act, act_win, act_hwnd);
+        let summary = human_action_summary(&op, act, act_win);
+
+        // 1. Loop Guard (3 consecutive identical side-effect ops within 10s with 0 frame delta)
+        if policy_mode != "guide" && is_side_effect_op(&op) {
+            let tripped = state
+                .loop_guard
+                .lock()
+                .map(|mut lg| lg.check_and_record(&op, &target_sig))
+                .unwrap_or(false);
+            if tripped {
+                loop_guard_triggered = true;
+                let ms = (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+                state.journal.append(JournalEntry {
+                    ts: String::new(),
+                    op: op.clone(),
+                    target: target_sig,
+                    policy_mode: policy_mode.clone(),
+                    latency_ms: ms,
+                    ok: false,
+                    summary: format!("loop_guard_triggered: {summary}"),
+                });
+                results.push(json!({
+                    "index": idx,
+                    "op": op,
+                    "ok": false,
+                    "error": "loop_guard_triggered",
+                    "ms": ms,
+                }));
+                break;
+            }
+        }
+
+        // 2. Guide / Dry-Run Policy: validate & highlight targets via /annotate without injecting input
+        if policy_mode == "guide" && is_side_effect_op(&op) {
+            let (rx, ry, rw, rh) =
+                resolve_target_rect(state, &op, act, act_win, act_hwnd).await;
+            state
+                .annotate
+                .add_box([rx, ry, rw, rh], format!("GUIDE: {summary}"), "#22D3EE", 2200);
+            let ms = (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+            state.journal.append(JournalEntry {
+                ts: String::new(),
+                op: op.clone(),
+                target: target_sig,
+                policy_mode: policy_mode.clone(),
+                latency_ms: ms,
+                ok: true,
+                summary: format!("guide: {summary}"),
+            });
+            results.push(json!({
+                "index": idx,
+                "op": op,
+                "ok": true,
+                "dry_run": true,
+                "policy_mode": "guide",
+                "target": [rx, ry, rw, rh],
+                "ms": ms,
+            }));
+            executed += 1;
+            continue;
+        }
+
+        // 3. Confirm Policy (or confirm_high_impact for launch / close_window / alt+f4)
+        let needs_confirm = is_side_effect_op(&op)
+            && (policy_mode == "confirm"
+                || (state.confirm_high_impact.load(Ordering::SeqCst)
+                    && is_high_impact_op(&op, act)));
+        if needs_confirm {
+            let (rx, ry, rw, rh) =
+                resolve_target_rect(state, &op, act, act_win, act_hwnd).await;
+            let anchor_x = rx + rw / 2;
+            let anchor_y = ry + rh / 2;
+            let summary_c = summary.clone();
+            let approved = tokio::task::spawn_blocking(move || {
+                confirm::prompt_confirm(&summary_c, anchor_x, anchor_y, 10_000)
+            })
+            .await
+            .unwrap_or(false);
+
+            if !approved {
+                let ms = (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+                state.journal.append(JournalEntry {
+                    ts: String::new(),
+                    op: op.clone(),
+                    target: target_sig,
+                    policy_mode: policy_mode.clone(),
+                    latency_ms: ms,
+                    ok: false,
+                    summary: format!("denied: {summary}"),
+                });
+                results.push(json!({
+                    "index": idx,
+                    "op": op,
+                    "ok": false,
+                    "error": "confirmation_denied",
+                    "ms": ms,
+                }));
+                break;
+            }
+        }
+
+        let click_rings_on = state.overlay.get_config().click_rings;
+        let mut step_failed = false;
 
         let mut step_res = match op.as_str() {
             "launch" => {
@@ -150,6 +317,9 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                 let ok = if op == "focus_window" {
                     let mut focused = false;
                     loop {
+                        if state.paused.load(Ordering::SeqCst) {
+                            break;
+                        }
                         if target_hwnd == 0 && !act_win.is_empty() {
                             if let Some(w) = win32::find_window_by_title(act_win) {
                                 target_hwnd = w.hwnd;
@@ -177,16 +347,16 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                 };
 
                 if target_hwnd == 0 {
-                    results.push(json!({
+                    step_failed = true;
+                    json!({
                         "index": idx,
                         "op": op,
                         "ok": false,
                         "error": format!("window not found: {act_win}"),
-                        "ms": (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0,
-                    }));
-                    break;
+                    })
+                } else {
+                    json!({ "index": idx, "op": op, "ok": ok, "hwnd": target_hwnd, "title": matched_title })
                 }
-                json!({ "index": idx, "op": op, "ok": ok, "hwnd": target_hwnd, "title": matched_title })
             }
             "click" | "double_click" | "right_click" => {
                 let x = act.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -197,6 +367,9 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                 };
                 let count = if op == "double_click" { 2 } else { 1 };
                 let ok = win32::click_at(x, y, button, count);
+                if ok && click_rings_on {
+                    state.annotate.add_click_ring(x, y);
+                }
                 json!({ "index": idx, "op": op, "ok": ok, "x": x, "y": y })
             }
             "move" => {
@@ -237,14 +410,8 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                 match win32::send_hotkey(&keys) {
                     Ok(()) => json!({ "index": idx, "op": op, "ok": true, "keys": combo_str }),
                     Err(e) => {
-                        results.push(json!({
-                            "index": idx,
-                            "op": op,
-                            "ok": false,
-                            "error": e,
-                            "ms": (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0,
-                        }));
-                        break;
+                        step_failed = true;
+                        json!({ "index": idx, "op": op, "ok": false, "error": e })
                     }
                 }
             }
@@ -257,6 +424,16 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                     .unwrap_or_default();
                 let res = state.uia.invoke_ref(elem_ref).await;
                 if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    if click_rings_on {
+                        if let (Some(cx), Some(cy)) = (
+                            res.get("x").and_then(|v| v.as_i64()),
+                            res.get("y").and_then(|v| v.as_i64()),
+                        ) {
+                            if cx != 0 || cy != 0 {
+                                state.annotate.add_click_ring(cx as i32, cy as i32);
+                            }
+                        }
+                    }
                     let mut out = res;
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("index".to_string(), json!(idx));
@@ -264,37 +441,38 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                     }
                     out
                 } else {
+                    step_failed = true;
                     let err = res
                         .get("error")
                         .and_then(|v| v.as_str())
                         .unwrap_or("stale_element");
-                    results.push(json!({
-                        "index": idx,
-                        "op": op,
-                        "ok": false,
-                        "error": err,
-                        "ms": (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0,
-                    }));
-                    break;
+                    json!({ "index": idx, "op": op, "ok": false, "error": err })
                 }
             }
             _ => {
-                results.push(json!({
-                    "index": idx,
-                    "op": op,
-                    "ok": false,
-                    "error": format!("unsupported op: {op}"),
-                    "ms": (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0,
-                }));
-                break;
+                step_failed = true;
+                json!({ "index": idx, "op": op, "ok": false, "error": format!("unsupported op: {op}") })
             }
         };
 
         let ms = (t_step.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+        let step_ok = step_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if let Some(obj) = step_res.as_object_mut() {
             obj.insert("ms".to_string(), json!(ms));
         }
+        state.journal.append(JournalEntry {
+            ts: String::new(),
+            op: op.clone(),
+            target: target_sig,
+            policy_mode: policy_mode.clone(),
+            latency_ms: ms,
+            ok: step_ok,
+            summary,
+        });
         results.push(step_res);
+        if step_failed {
+            break;
+        }
         executed += 1;
     }
 
@@ -303,6 +481,16 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
         state.overlay.set_mode("idle");
     }
     let total_ms = (t_batch.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+    if loop_guard_triggered {
+        return json!({
+            "ok": false,
+            "loop_guard_triggered": true,
+            "error": "loop_guard_triggered",
+            "executed": executed,
+            "results": results,
+            "total_ms": total_ms,
+        });
+    }
     json!({
         "ok": true,
         "executed": executed,

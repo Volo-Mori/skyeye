@@ -441,6 +441,65 @@ class SkyEyeV10Tests(unittest.TestCase):
         finally:
             ctx3.exception.close()
 
+    def test_annotate_guide_loop_guard_journal_and_doctor(self) -> None:
+        bin_override = os.environ.get("SKYEYE_BIN")
+        if not bin_override:
+            self.skipTest("v2.3.0 endpoints and CLI require Rust skyeye.exe")
+
+        # 1. POST /annotate
+        ann = _req(
+            "POST",
+            "/annotate",
+            {"x": 40, "y": 40, "w": 120, "h": 44, "label": "Test Box", "color": "#22D3EE", "duration_ms": 250},
+        )
+        self.assertTrue(ann["ok"])
+        self.assertGreaterEqual(ann["id"], 1)
+
+        # 2. Guide / dry_run policy mode does not inject input and returns dry_run=True
+        guide_res = _req(
+            "POST",
+            "/act",
+            {
+                "policy_mode": "guide",
+                "actions": [{"op": "click", "x": 60, "y": 60}],
+            },
+        )
+        self.assertTrue(guide_res["ok"])
+        self.assertEqual(guide_res["executed"], 1)
+        self.assertTrue(guide_res["results"][0].get("dry_run"))
+        self.assertEqual(guide_res["results"][0].get("policy_mode"), "guide")
+
+        # 3. Loop guard triggers on 3rd consecutive identical no-op-delta hotkey within 10s
+        lg1 = _req("POST", "/act", {"actions": [{"op": "hotkey", "keys": ["shift"]}]})
+        self.assertTrue(lg1["ok"])
+        lg2 = _req("POST", "/act", {"actions": [{"op": "hotkey", "keys": ["shift"]}]})
+        self.assertTrue(lg2["ok"])
+        lg3 = _req("POST", "/act", {"actions": [{"op": "hotkey", "keys": ["shift"]}]})
+        self.assertFalse(lg3["ok"])
+        self.assertTrue(lg3.get("loop_guard_triggered"))
+
+        # 4. GET /journal returns recent entries (including same-origin Studio check)
+        j = _req("GET", "/journal?limit=10")
+        self.assertTrue(j["ok"])
+        self.assertGreater(j["count"], 0)
+        self.assertIn("ts", j["entries"][0])
+        self.assertIn("op", j["entries"][0])
+
+        # 5. skyeye.exe doctor --json
+        proc = subprocess.run(
+            [bin_override, "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"doctor failed: {proc.stderr} {proc.stdout}")
+        doc = json.loads(proc.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertTrue(doc["uia_com"])
+        self.assertTrue(doc["bitblt_capture"])
+        self.assertIn("port_17777", doc)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

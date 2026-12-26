@@ -16,6 +16,7 @@
     --accent-dim: rgba(34, 211, 238, 0.14);
     --danger: #f43f5e;
     --ok: #10b981;
+    --warn: #f59e0b;
     --radius: 10px;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -32,7 +33,7 @@
   .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 20px 48px; }
   header {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+    gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
   }
   .brand { display: flex; align-items: center; gap: 10px; }
   .dot {
@@ -41,6 +42,7 @@
   }
   h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
   .ver { font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 2px 7px; border: 1px solid var(--border); border-radius: 99px; }
+  .tabs { display: flex; gap: 8px; }
   .status-pill {
     font-family: var(--mono); font-size: 11px; padding: 4px 10px; border-radius: 99px;
     background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
@@ -121,6 +123,13 @@
     display: none; background: #1c1518; border: 1px solid rgba(244,63,94,0.45);
     border-radius: var(--radius); padding: 12px 14px; margin-bottom: 16px; gap: 8px; align-items: center; flex-wrap: wrap;
   }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  td.mono { font-family: var(--mono); font-size: 11px; }
+  .badge { font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 5px; }
+  .badge.ok { background: rgba(16,185,129,0.16); color: var(--ok); }
+  .badge.fail { background: rgba(244,63,94,0.18); color: #fda4af; }
 </style>
 </head>
 <body>
@@ -129,7 +138,11 @@
     <div class="brand">
       <div class="dot"></div>
       <h1>SkyEye HUD Studio</h1>
-      <span class="ver">v2.2.0</span>
+      <span class="ver">v2.3.0</span>
+    </div>
+    <div class="tabs">
+      <button id="tabCustomBtn" class="active">HUD Customizer</button>
+      <button id="tabActivityBtn">Activity Log</button>
     </div>
     <div id="statusPill" class="status-pill">Connecting...</div>
   </header>
@@ -140,63 +153,85 @@
     <button id="tokBtn">Connect</button>
   </div>
 
-  <div class="preview-bar">
-    <span class="lbl">Preview State (2s)</span>
-    <button data-preview="idle">Idle</button>
-    <button data-preview="acting">Acting</button>
-    <button data-preview="speaking">Speaking</button>
-    <button data-preview="paused">Paused</button>
-    <button data-preview="stopped">Stopped</button>
-    <div class="spacer"></div>
-    <button id="resetBtn" class="danger">Reset Defaults</button>
+  <div id="customView">
+    <div class="preview-bar">
+      <span class="lbl">Preview State (2s)</span>
+      <button data-preview="idle">Idle</button>
+      <button data-preview="acting">Acting</button>
+      <button data-preview="speaking">Speaking</button>
+      <button data-preview="paused">Paused</button>
+      <button data-preview="stopped">Stopped</button>
+      <div class="spacer"></div>
+      <span class="lbl">Policy</span>
+      <div id="policyRow" class="row"></div>
+      <button id="resetBtn" class="danger">Reset Defaults</button>
+    </div>
+
+    <div class="grid">
+      <div class="card full">
+        <h2>HUD Style (8 Native)</h2>
+        <div id="stylesGrid" class="styles-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>Reactive Preset</h2>
+        <div id="reactiveRow" class="row" style="margin-bottom:14px"></div>
+        <h2>Color Theme &amp; Accent</h2>
+        <div id="themeRow" class="row" style="margin-bottom:10px"></div>
+        <div class="row">
+          <span style="color:var(--muted)">Custom Accent:</span>
+          <input id="accentPicker" type="color" value="#22D3EE">
+          <input id="accentText" type="text" placeholder="#RRGGBB" style="width:94px;font-family:var(--mono)">
+          <button id="clearAccent" class="mini-x">Clear</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Position &amp; Frame Rate</h2>
+        <div id="posGrid" class="pos-grid" style="margin-bottom:14px"></div>
+        <div class="row">
+          <span style="color:var(--muted)">FPS:</span>
+          <div id="fpsRow" class="row"></div>
+        </div>
+      </div>
+
+      <div class="card full">
+        <h2>Per-State Color Overrides <span style="font-weight:400;text-transform:none">(clear = fallback to reactive preset / theme)</span></h2>
+        <div id="stateColorsGrid" class="state-grid"></div>
+      </div>
+
+      <div class="card full">
+        <h2>Motion, Glow, Contrast &amp; Safety Knobs</h2>
+        <div id="slidersGrid" class="slider-list"></div>
+        <div id="checksRow" class="checks"></div>
+      </div>
+
+      <div class="card full">
+        <h2>Saved Presets</h2>
+        <div class="row">
+          <input id="presetName" type="text" placeholder="Preset name (e.g. Night Mode)" style="width:230px">
+          <button id="savePresetBtn">Save Current as Preset</button>
+        </div>
+        <div id="presetList" class="preset-list"></div>
+      </div>
+    </div>
   </div>
 
-  <div class="grid">
-    <div class="card full">
-      <h2>HUD Style (8 Native)</h2>
-      <div id="stylesGrid" class="styles-grid"></div>
+  <div id="activityView" style="display:none">
+    <div class="preview-bar">
+      <span class="lbl">Audit Journal</span>
+      <button id="refreshJournalBtn">Refresh</button>
+      <label class="chk" style="margin-left:6px"><input id="autoRefreshChk" type="checkbox" checked><span>Auto-refresh (2s)</span></label>
+      <div class="spacer"></div>
+      <button id="copyJsonlBtn">Copy JSONL</button>
     </div>
-
-    <div class="card">
-      <h2>Reactive Preset</h2>
-      <div id="reactiveRow" class="row" style="margin-bottom:14px"></div>
-      <h2>Color Theme &amp; Accent</h2>
-      <div id="themeRow" class="row" style="margin-bottom:10px"></div>
-      <div class="row">
-        <span style="color:var(--muted)">Custom Accent:</span>
-        <input id="accentPicker" type="color" value="#22D3EE">
-        <input id="accentText" type="text" placeholder="#RRGGBB" style="width:94px;font-family:var(--mono)">
-        <button id="clearAccent" class="mini-x">Clear</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Position &amp; Frame Rate</h2>
-      <div id="posGrid" class="pos-grid" style="margin-bottom:14px"></div>
-      <div class="row">
-        <span style="color:var(--muted)">FPS:</span>
-        <div id="fpsRow" class="row"></div>
-      </div>
-    </div>
-
-    <div class="card full">
-      <h2>Per-State Color Overrides <span style="font-weight:400;text-transform:none">(clear = fallback to reactive preset / theme)</span></h2>
-      <div id="stateColorsGrid" class="state-grid"></div>
-    </div>
-
-    <div class="card full">
-      <h2>Motion, Glow &amp; Layout Knobs</h2>
-      <div id="slidersGrid" class="slider-list"></div>
-      <div id="checksRow" class="checks"></div>
-    </div>
-
-    <div class="card full">
-      <h2>Saved Presets</h2>
-      <div class="row">
-        <input id="presetName" type="text" placeholder="Preset name (e.g. Night Mode)" style="width:230px">
-        <button id="savePresetBtn">Save Current as Preset</button>
-      </div>
-      <div id="presetList" class="preset-list"></div>
+    <div class="card full" style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>Timestamp</th><th>Op</th><th>Summary</th><th>Policy</th><th>Latency</th><th>Result</th></tr>
+        </thead>
+        <tbody id="journalBody"></tbody>
+      </table>
     </div>
   </div>
 </div>
@@ -224,6 +259,7 @@
     cyber: "#22D3EE", crimson: "#F43F5E", amber: "#F59E0B",
     emerald: "#10B981", violet: "#8B5CF6", mono: "#D4D4D8"
   };
+  const POLICY_META = { auto: "Auto", guide: "Guide", confirm: "Confirm" };
   const SLIDERS = [
     ["scale", "Scale", 0.6, 1.5, 0.05, v => v.toFixed(2) + "x"],
     ["opacity", "Opacity", 0.2, 1.0, 0.05, v => Math.round(v * 100) + "%"],
@@ -235,6 +271,10 @@
     ["margin_y", "Margin Y", 0, 200, 2, v => v + " px"]
   ];
   const CHECKS = [
+    ["backdrop", "Frosted Backdrop"],
+    ["click_rings", "Click Rings"],
+    ["physical_takeover", "Physical Takeover"],
+    ["confirm_high_impact", "Confirm High-Impact"],
     ["breathing", "Breathing Pulse"],
     ["show_ticks", "Outer Ticks"],
     ["show_bar", "Activity Bar"],
@@ -247,6 +287,8 @@
   let state = null;
   let timer = null;
   let pending = {};
+  let journalEntries = [];
+  let activeTab = "custom";
 
   const $ = id => document.getElementById(id);
   const setPill = (txt, cls) => {
@@ -286,7 +328,7 @@
         const res = await api("POST", "/overlay", p);
         state.config = res.config;
         render();
-        setPill("Saved • " + state.config.style + " / " + state.config.reactive_preset, "ok");
+        setPill("Saved • " + state.config.style + " / " + state.config.policy_mode, "ok");
       } catch (e) {
         setPill(e.message, "err");
       }
@@ -297,6 +339,15 @@
   function render() {
     if (!state) return;
     const c = state.config;
+
+    $("policyRow").innerHTML = "";
+    (state.policy_modes || ["auto", "guide", "confirm"]).forEach(pm => {
+      const b = document.createElement("button");
+      b.className = c.policy_mode === pm ? "active" : "";
+      b.textContent = POLICY_META[pm] || pm;
+      b.onclick = () => queuePatch({ policy_mode: pm }, true);
+      $("policyRow").appendChild(b);
+    });
 
     $("stylesGrid").innerHTML = "";
     state.styles.forEach(s => {
@@ -412,6 +463,69 @@
     });
   }
 
+  async function loadJournal() {
+    try {
+      const data = await api("GET", "/journal?limit=50");
+      journalEntries = data.entries || [];
+      const body = $("journalBody");
+      body.innerHTML = "";
+      journalEntries.forEach(ent => {
+        const tr = document.createElement("tr");
+        const cells = [
+          [ent.ts, "mono"],
+          [ent.op, "mono"],
+          [ent.summary, ""],
+          [ent.policy_mode, "mono"],
+          [Number(ent.latency_ms).toFixed(1) + " ms", "mono"]
+        ];
+        cells.forEach(([txt, cls]) => {
+          const td = document.createElement("td");
+          if (cls) td.className = cls;
+          td.textContent = txt;
+          tr.appendChild(td);
+        });
+        const tdOk = document.createElement("td");
+        const badge = document.createElement("span");
+        badge.className = "badge " + (ent.ok ? "ok" : "fail");
+        badge.textContent = ent.ok ? "OK" : "BLOCKED";
+        tdOk.appendChild(badge);
+        tr.appendChild(tdOk);
+        body.appendChild(tr);
+      });
+    } catch (e) {
+      setPill(e.message, "err");
+    }
+  }
+
+  $("tabCustomBtn").onclick = () => {
+    activeTab = "custom";
+    $("tabCustomBtn").classList.add("active");
+    $("tabActivityBtn").classList.remove("active");
+    $("customView").style.display = "block";
+    $("activityView").style.display = "none";
+  };
+  $("tabActivityBtn").onclick = () => {
+    activeTab = "activity";
+    $("tabActivityBtn").classList.add("active");
+    $("tabCustomBtn").classList.remove("active");
+    $("customView").style.display = "none";
+    $("activityView").style.display = "block";
+    loadJournal();
+  };
+  $("refreshJournalBtn").onclick = loadJournal;
+  $("copyJsonlBtn").onclick = async () => {
+    const txt = journalEntries.map(e => JSON.stringify(e)).join("\n");
+    try {
+      await navigator.clipboard.writeText(txt);
+      setPill("Copied " + journalEntries.length + " JSONL rows", "ok");
+    } catch {
+      setPill("Clipboard blocked", "err");
+    }
+  };
+  setInterval(() => {
+    if (activeTab === "activity" && $("autoRefreshChk").checked && token) loadJournal();
+  }, 2000);
+
   $("accentPicker").oninput = e => queuePatch({ accent: e.target.value, reactive_preset: "theme" }, false);
   $("accentText").onchange = e => queuePatch({ accent: e.target.value.trim() || null, reactive_preset: "theme" }, true);
   $("clearAccent").onclick = () => queuePatch({ accent: null }, true);
@@ -439,7 +553,7 @@
     try {
       state = await api("GET", "/overlay");
       render();
-      setPill("Connected • " + state.config.style + " / " + state.config.reactive_preset, "ok");
+      setPill("Connected • " + state.config.style + " / " + state.config.policy_mode, "ok");
     } catch (e) {
       setPill(e.message, "err");
     }

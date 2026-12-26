@@ -45,6 +45,10 @@ enum UiaReq {
         elem_ref: String,
         reply: oneshot::Sender<Value>,
     },
+    ResolveRef {
+        elem_ref: String,
+        reply: oneshot::Sender<Option<(i32, i32, i32, i32)>>,
+    },
 }
 
 #[derive(Clone)]
@@ -96,6 +100,14 @@ impl UiaHandle {
         }
         recv.await
             .unwrap_or_else(|_| json!({ "ok": false, "error": "uia_reply_dropped" }))
+    }
+
+    pub async fn resolve_ref(&self, elem_ref: String) -> Option<(i32, i32, i32, i32)> {
+        let (reply, recv) = oneshot::channel();
+        if self.tx.send(UiaReq::ResolveRef { elem_ref, reply }).is_err() {
+            return None;
+        }
+        recv.await.ok().flatten()
     }
 }
 
@@ -178,6 +190,9 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                     match req {
                         UiaReq::Tree { reply, .. } | UiaReq::InvokeRef { reply, .. } => {
                             let _ = reply.send(msg);
+                        }
+                        UiaReq::ResolveRef { reply, .. } => {
+                            let _ = reply.send(None);
                         }
                     }
                 }
@@ -275,12 +290,17 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                                                 let id = items.len();
                                                 let elem_ref = format!("g{gen}:{id}");
                                                 let pw = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                                                let safe_name = if pw {
+                                                    "[REDACTED]".to_string()
+                                                } else {
+                                                    name_trimmed.chars().take(80).collect()
+                                                };
                                                 handle_cache.insert(elem_ref.clone(), el.clone());
                                                 items.push(UiItem {
                                                     id,
                                                     elem_ref,
                                                     control_type: control_type_name(ct_id).to_string(),
-                                                    name: name_trimmed.chars().take(80).collect(),
+                                                    name: safe_name,
                                                     x: rect.left + w / 2,
                                                     y: rect.top + h / 2,
                                                     password: pw,
@@ -375,20 +395,46 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                         }));
                         continue;
                     };
+                    let rect_opt = el.CachedBoundingRectangle().ok();
+                    let center = rect_opt.as_ref().map(|rect| {
+                        (
+                            rect.left + (rect.right - rect.left) / 2,
+                            rect.top + (rect.bottom - rect.top) / 2,
+                        )
+                    });
                     let invoked = el
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                         .and_then(|p| p.Invoke())
                         .is_ok();
                     if invoked {
-                        let _ = reply.send(json!({ "ok": true, "ref": elem_ref, "method": "invoke" }));
-                    } else if let Ok(rect) = el.CachedBoundingRectangle() {
-                        let cx = rect.left + (rect.right - rect.left) / 2;
-                        let cy = rect.top + (rect.bottom - rect.top) / 2;
+                        let (cx, cy) = center.unwrap_or((0, 0));
+                        let _ = reply.send(json!({
+                            "ok": true,
+                            "ref": elem_ref,
+                            "x": cx,
+                            "y": cy,
+                            "method": "invoke",
+                        }));
+                    } else if let Some((cx, cy)) = center {
                         let ok = win32::click_at(cx, cy, "left", 1);
                         let _ = reply.send(json!({ "ok": ok, "ref": elem_ref, "x": cx, "y": cy, "method": "click" }));
                     } else {
                         let _ = reply.send(json!({ "ok": false, "error": "stale_element", "ref": elem_ref }));
                     }
+                }
+                UiaReq::ResolveRef { elem_ref, reply } => {
+                    let rect = handle_cache
+                        .get(&elem_ref)
+                        .and_then(|el| el.CachedBoundingRectangle().ok())
+                        .map(|r| {
+                            (
+                                r.left,
+                                r.top,
+                                (r.right - r.left).max(8),
+                                (r.bottom - r.top).max(8),
+                            )
+                        });
+                    let _ = reply.send(rect);
                 }
             }
         }

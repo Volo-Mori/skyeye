@@ -4,7 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
 
+use crate::annotate::AnnotateHandle;
+use crate::journal::JournalHandle;
 use crate::overlay::OverlayHandle;
+use crate::policy::LoopGuard;
 use crate::uia::UiaHandle;
 
 pub struct AppState {
@@ -13,6 +16,9 @@ pub struct AppState {
     pub paused: AtomicBool,
     pub pause_reason: Mutex<String>,
     pub acting: AtomicBool,
+    pub physical_takeover: AtomicBool,
+    pub policy_mode: Mutex<String>,
+    pub confirm_high_impact: AtomicBool,
     pub frame_seq: AtomicU64,
     pub screen_w: i32,
     pub screen_h: i32,
@@ -22,6 +28,9 @@ pub struct AppState {
     pub last_thumb: Mutex<Option<Vec<u8>>>,
     pub uia: UiaHandle,
     pub overlay: OverlayHandle,
+    pub annotate: AnnotateHandle,
+    pub journal: JournalHandle,
+    pub loop_guard: Mutex<LoopGuard>,
     pub uia_engine: String,
     pub shutdown: Notify,
 }
@@ -30,17 +39,23 @@ impl AppState {
     pub fn new(
         port: u16,
         auth_token: String,
-        screen_w: i32,
-        screen_h: i32,
+        screen: (i32, i32),
         uia: UiaHandle,
         overlay: OverlayHandle,
+        annotate: AnnotateHandle,
+        journal: JournalHandle,
     ) -> Self {
+        let (screen_w, screen_h) = screen;
+        let cfg = overlay.get_config();
         Self {
             port,
             auth_token,
             paused: AtomicBool::new(false),
             pause_reason: Mutex::new(String::new()),
             acting: AtomicBool::new(false),
+            physical_takeover: AtomicBool::new(cfg.physical_takeover),
+            policy_mode: Mutex::new(cfg.policy_mode.clone()),
+            confirm_high_impact: AtomicBool::new(cfg.confirm_high_impact),
             frame_seq: AtomicU64::new(0),
             screen_w,
             screen_h,
@@ -50,8 +65,29 @@ impl AppState {
             last_thumb: Mutex::new(None),
             uia,
             overlay,
+            annotate,
+            journal,
+            loop_guard: Mutex::new(LoopGuard::new()),
             uia_engine: "rust-uia8-v2".to_string(),
             shutdown: Notify::new(),
+        }
+    }
+
+    pub fn get_policy_mode(&self) -> String {
+        self.policy_mode
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    pub fn sync_overlay_policy(&self) {
+        let cfg = self.overlay.get_config();
+        self.physical_takeover
+            .store(cfg.physical_takeover, Ordering::SeqCst);
+        self.confirm_high_impact
+            .store(cfg.confirm_high_impact, Ordering::SeqCst);
+        if let Ok(mut pm) = self.policy_mode.lock() {
+            *pm = cfg.policy_mode;
         }
     }
 
@@ -90,11 +126,17 @@ impl AppState {
             })
         });
 
+        let paused = self.paused.load(Ordering::SeqCst);
+        let paused_by_user = paused && pause_reason == "paused_by_user";
         serde_json::json!({
             "ok": true,
-            "paused": self.paused.load(Ordering::SeqCst),
+            "paused": paused,
+            "paused_by_user": paused_by_user,
             "pause_reason": pause_reason,
             "acting": self.acting.load(Ordering::SeqCst),
+            "physical_takeover": self.physical_takeover.load(Ordering::SeqCst),
+            "policy_mode": self.get_policy_mode(),
+            "confirm_high_impact": self.confirm_high_impact.load(Ordering::SeqCst),
             "fps": 0.0,
             "capture_mode": "on_demand",
             "frame_seq": self.frame_seq.load(Ordering::SeqCst),

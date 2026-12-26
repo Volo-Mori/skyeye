@@ -39,6 +39,7 @@ class SkyEyeBridge:
         self._lock = threading.Lock()
         self._last_ui_window: str = ""
         self._last_ui_map: Dict[str, Dict[str, Any]] = {}  # semantic key -> node dict
+        self._has_ui_snapshot: bool = False
         self._daemon_proc: Optional[subprocess.Popen[bytes]] = None
 
     def status(self) -> Dict[str, Any]:
@@ -127,10 +128,12 @@ class SkyEyeBridge:
 
         prev_win = self._last_ui_window
         prev_map = self._last_ui_map
+        had_snap = self._has_ui_snapshot
         self._last_ui_window = win_name
         self._last_ui_map = cur_map
+        self._has_ui_snapshot = True
 
-        if diff_only and prev_map and prev_win == win_name:
+        if diff_only and had_snap and prev_win == win_name:
             delta_lines = [f"UI_DIFF: {win_name} (gen=g{gen})"]
             unchanged = 0
             for k, cur in cur_map.items():

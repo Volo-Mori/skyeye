@@ -1,8 +1,8 @@
 [package]
 name = "skyeye"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
-description = "Native Rust SkyEye desktop control daemon (HTTP/1.1 keep-alive + CUIAutomation8 + SendInput + WinRT OCR + HUD Studio & tray)"
+description = "Native Rust SkyEye desktop control daemon (CUIAutomation8 + Confirm Pill + Annotations + Journal + HUD Studio + MCP/CLI)"
 license = "MIT"
 
 [[bin]]

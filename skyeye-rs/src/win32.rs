@@ -1,8 +1,10 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde::Serialize;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
@@ -17,19 +19,58 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, SendInput, VIRTUAL_KEY,
     VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
     VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetTopWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
-    ShowWindow, WM_CLOSE, WM_NULL, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetTopWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, WM_CLOSE, WM_NULL, WS_EX_TOOLWINDOW,
 };
 
 static SELF_ELEVATED: AtomicBool = AtomicBool::new(false);
+static INJECTED_MOUSE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static INJECTED_KEY_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static ORIGIN_INSTANT: OnceLock<Instant> = OnceLock::new();
+
+fn mono_ms() -> u64 {
+    ORIGIN_INSTANT
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+pub fn is_self_elevated() -> bool {
+    SELF_ELEVATED.load(Ordering::Relaxed)
+}
+
+pub fn in_injected_mouse_window() -> bool {
+    mono_ms() <= INJECTED_MOUSE_UNTIL_MS.load(Ordering::Acquire)
+}
+
+pub fn in_injected_key_window() -> bool {
+    mono_ms() <= INJECTED_KEY_UNTIL_MS.load(Ordering::Acquire)
+}
+
+pub fn window_rect(hwnd_val: isize) -> Option<(i32, i32, i32, i32)> {
+    if hwnd_val == 0 {
+        return None;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(HWND(hwnd_val as *mut _), &mut r).is_ok() {
+            let w = (r.right - r.left).max(0);
+            let h = (r.bottom - r.top).max(0);
+            if w > 0 && h > 0 {
+                return Some((r.left, r.top, w, h));
+            }
+        }
+        None
+    }
+}
 
 pub fn init_dpi_and_elevation() {
     unsafe {
@@ -311,7 +352,56 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
     if inputs.is_empty() {
         return true;
     }
-    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 }
+    let now = mono_ms();
+    let has_mouse = inputs.iter().any(|i| i.r#type == INPUT_MOUSE);
+    let has_key = inputs.iter().any(|i| i.r#type == INPUT_KEYBOARD);
+    if has_mouse {
+        INJECTED_MOUSE_UNTIL_MS.store(now + 140, Ordering::Release);
+    }
+    if has_key {
+        INJECTED_KEY_UNTIL_MS.store(now + 140, Ordering::Release);
+    }
+    let ok = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 };
+    let after = mono_ms();
+    if has_mouse {
+        INJECTED_MOUSE_UNTIL_MS.store(after + 100, Ordering::Release);
+    }
+    if has_key {
+        INJECTED_KEY_UNTIL_MS.store(after + 100, Ordering::Release);
+    }
+    ok
+}
+
+pub fn release_all_modifiers() {
+    let mods = [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    let batch: Vec<INPUT> = mods
+        .iter()
+        .map(|&vk| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })
+        .collect();
+    let _ = send_inputs(&batch);
 }
 
 pub fn move_mouse(x: i32, y: i32) -> bool {

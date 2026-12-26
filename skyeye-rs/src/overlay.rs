@@ -8,11 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP,
-    HGDIOBJ, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, DrawTextW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HGDIOBJ, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -51,6 +52,16 @@ pub const POSITIONS: [&str; 6] = [
     "bottom-center",
 ];
 pub const FPS_OPTIONS: [u32; 3] = [15, 30, 60];
+pub const POLICY_MODES: [&str; 3] = ["auto", "guide", "confirm"];
+
+pub fn normalize_policy_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "guide" | "dry_run" => Some("guide"),
+        "confirm" => Some("confirm"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -128,6 +139,11 @@ pub struct OverlayProfile {
     pub show_bar: bool,
     pub rgb_cycle: bool,
     pub action_flash: bool,
+    pub backdrop: bool,
+    pub click_rings: bool,
+    pub physical_takeover: bool,
+    pub policy_mode: String,
+    pub confirm_high_impact: bool,
 }
 
 impl Default for OverlayProfile {
@@ -143,7 +159,7 @@ impl Default for OverlayProfile {
             margin_y: 56,
             scale: 1.0,
             opacity: 1.0,
-            idle_dim: 1.0,
+            idle_dim: 0.90,
             fps: 30,
             speed: 1.0,
             acting_speed_boost: 2.5,
@@ -153,6 +169,11 @@ impl Default for OverlayProfile {
             show_bar: true,
             rgb_cycle: false,
             action_flash: true,
+            backdrop: true,
+            click_rings: true,
+            physical_takeover: true,
+            policy_mode: "auto".to_string(),
+            confirm_high_impact: false,
         }
     }
 }
@@ -187,9 +208,12 @@ impl OverlayProfile {
         }
         self.opacity = self.opacity.clamp(0.2, 1.0);
         if !self.idle_dim.is_finite() {
-            self.idle_dim = 1.0;
+            self.idle_dim = 0.90;
         }
         self.idle_dim = self.idle_dim.clamp(0.1, 1.0);
+        self.policy_mode = normalize_policy_mode(&self.policy_mode)
+            .unwrap_or("auto")
+            .to_string();
         if !FPS_OPTIONS.contains(&self.fps) {
             self.fps = 30;
         }
@@ -238,6 +262,11 @@ pub struct OverlayConfig {
     pub show_bar: bool,
     pub rgb_cycle: bool,
     pub action_flash: bool,
+    pub backdrop: bool,
+    pub click_rings: bool,
+    pub physical_takeover: bool,
+    pub policy_mode: String,
+    pub confirm_high_impact: bool,
     pub presets: BTreeMap<String, OverlayProfile>,
 }
 
@@ -270,6 +299,11 @@ impl OverlayConfig {
             show_bar: self.show_bar,
             rgb_cycle: self.rgb_cycle,
             action_flash: self.action_flash,
+            backdrop: self.backdrop,
+            click_rings: self.click_rings,
+            physical_takeover: self.physical_takeover,
+            policy_mode: self.policy_mode.clone(),
+            confirm_high_impact: self.confirm_high_impact,
         }
     }
 
@@ -294,6 +328,11 @@ impl OverlayConfig {
         self.show_bar = p.show_bar;
         self.rgb_cycle = p.rgb_cycle;
         self.action_flash = p.action_flash;
+        self.backdrop = p.backdrop;
+        self.click_rings = p.click_rings;
+        self.physical_takeover = p.physical_takeover;
+        self.policy_mode = p.policy_mode.clone();
+        self.confirm_high_impact = p.confirm_high_impact;
     }
 
     pub fn sanitize(&mut self) {
@@ -338,6 +377,11 @@ pub struct OverlayPatch {
     pub show_bar: Option<bool>,
     pub rgb_cycle: Option<bool>,
     pub action_flash: Option<bool>,
+    pub backdrop: Option<bool>,
+    pub click_rings: Option<bool>,
+    pub physical_takeover: Option<bool>,
+    pub policy_mode: Option<String>,
+    pub confirm_high_impact: Option<bool>,
     pub save_preset: Option<String>,
     pub load_preset: Option<String>,
     pub delete_preset: Option<String>,
@@ -378,9 +422,9 @@ pub fn normalize_hex_color(s: &str) -> Option<String> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Rgb(f32, f32, f32);
+pub(crate) struct Rgb(pub f32, pub f32, pub f32);
 
-fn parse_hex_rgb(s: &str) -> Option<Rgb> {
+pub(crate) fn parse_hex_rgb(s: &str) -> Option<Rgb> {
     let hex = s.trim().strip_prefix('#')?;
     if hex.len() != 6 {
         return None;
@@ -730,6 +774,26 @@ impl OverlayHandle {
         if let Some(v) = patch.action_flash {
             next.action_flash = v;
         }
+        if let Some(v) = patch.backdrop {
+            next.backdrop = v;
+        }
+        if let Some(v) = patch.click_rings {
+            next.click_rings = v;
+        }
+        if let Some(v) = patch.physical_takeover {
+            next.physical_takeover = v;
+        }
+        if let Some(pm) = patch.policy_mode {
+            let Some(norm) = normalize_policy_mode(&pm) else {
+                return Err(format!(
+                    "invalid policy_mode '{pm}' (expected auto, guide/dry_run, or confirm)"
+                ));
+            };
+            next.policy_mode = norm.to_string();
+        }
+        if let Some(v) = patch.confirm_high_impact {
+            next.confirm_high_impact = v;
+        }
 
         if let Some(del_name) = patch.delete_preset {
             next.presets.remove(del_name.trim());
@@ -819,6 +883,7 @@ struct Canvas<'a> {
     breathing: bool,
     show_ticks: bool,
     show_bar: bool,
+    backdrop: bool,
 }
 
 impl<'a> Canvas<'a> {
@@ -1034,7 +1099,7 @@ fn theme_palette(theme: &str, accent: Option<Rgb>, mode: u8, speed: f32) -> Pale
 
 /// Premultiplied alpha-over blend onto BGRA buffer
 #[inline]
-fn blend_px(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, rgb: Rgb, a: f32) {
+pub(crate) fn blend_px(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, rgb: Rgb, a: f32) {
     if !(0..w).contains(&x) || !(0..h).contains(&y) {
         return;
     }
@@ -1071,6 +1136,141 @@ fn angle_diff(a: f32, b: f32) -> f32 {
     d
 }
 
+pub(crate) struct TextDraw<'a> {
+    pub rect: [i32; 4],
+    pub text: &'a str,
+    pub font_px: i32,
+    pub bold: bool,
+    pub rgb: Rgb,
+    pub alpha: f32,
+}
+
+/// Draw anti-aliased text onto a premultiplied BGRA buffer via offscreen GDI coverage rasterization.
+pub(crate) fn draw_text_premul(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    spec: TextDraw<'_>,
+) {
+    let [x, y, max_w, max_h] = spec.rect;
+    if spec.text.is_empty() || max_w <= 2 || max_h <= 2 || spec.alpha <= 0.01 {
+        return;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: max_w,
+                biHeight: -max_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0) else {
+            let _ = DeleteDC(dc);
+            return;
+        };
+        if ptr.is_null() {
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(dc);
+            return;
+        }
+        let old_bmp = SelectObject(dc, hbmp);
+        let scratch = std::slice::from_raw_parts_mut(ptr as *mut u8, (max_w * max_h * 4) as usize);
+        scratch.fill(0);
+
+        let weight = if spec.bold { 650 } else { 450 };
+        let hfont = CreateFontW(
+            -spec.font_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ANTIALIASED_QUALITY.0 as u32,
+            0,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(dc, hfont);
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(0x00FF_FFFF));
+
+        let mut wide: Vec<u16> = spec.text.encode_utf16().collect();
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: max_w,
+            bottom: max_h,
+        };
+        let _ = DrawTextW(
+            dc,
+            &mut wide,
+            &mut rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        for sy in 0..max_h {
+            for sx in 0..max_w {
+                let si = ((sy * max_w + sx) * 4) as usize;
+                let cov = scratch[si].max(scratch[si + 1]).max(scratch[si + 2]) as f32 / 255.0;
+                if cov > 0.02 {
+                    blend_px(buf, buf_w, buf_h, x + sx, y + sy, spec.rgb, spec.alpha * cov);
+                }
+            }
+        }
+
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(hfont);
+        SelectObject(dc, old_bmp);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(dc);
+    }
+}
+
+fn draw_backdrop_disc(c: &mut Canvas<'_>, cx: f32, cy: f32, radius: f32, pal: Palette) {
+    if !c.backdrop {
+        return;
+    }
+    let glass = Rgb(6.0, 11.0, 18.0);
+    let rim = lerp_rgb(pal.dim, pal.mid, 0.50);
+    let max_y = (((cy + radius + 3.0) * c.scale).ceil() as i32).min(c.h);
+    let min_y = (((cy - radius - 3.0) * c.scale).floor() as i32).max(0);
+    for y in min_y..max_y {
+        let ly = (y as f32 + 0.5) / c.scale;
+        for x in 0..c.w {
+            let lx = (x as f32 + 0.5) / c.scale;
+            let dx = lx - cx;
+            let dy = ly - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r > radius + 1.5 {
+                continue;
+            }
+            if r < radius {
+                let fade = ((radius - r) / 5.0).clamp(0.0, 1.0);
+                c.blend(x, y, glass, fade * 0.64);
+            }
+            let d_rim = (r - (radius - 0.8)).abs();
+            if d_rim < 1.4 {
+                let aa = (1.0 - d_rim / 1.4).clamp(0.0, 1.0);
+                c.blend(x, y, rim, aa * 0.44);
+            }
+        }
+    }
+}
+
 fn draw_activity_bar(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     if !c.show_bar {
         return;
@@ -1080,7 +1280,20 @@ fn draw_activity_bar(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     let start_bx = (BASE_W - bar_w) as f32 * 0.5;
     let by = 140.0f32;
     let y0 = (by * c.scale).floor() as i32;
-    let y1 = ((by + 5.0) * c.scale).ceil() as i32;
+    let y1 = ((by + 5.5) * c.scale).ceil() as i32;
+
+    if c.backdrop {
+        let bg_x0 = ((start_bx - 4.0) * c.scale).floor() as i32;
+        let bg_x1 = ((start_bx + bar_w as f32 + 4.0) * c.scale).ceil() as i32;
+        let bg_y0 = ((by - 2.0) * c.scale).floor() as i32;
+        let bg_y1 = ((by + 7.5) * c.scale).ceil() as i32;
+        let glass = Rgb(6.0, 11.0, 18.0);
+        for yy in bg_y0..bg_y1 {
+            for xx in bg_x0..bg_x1 {
+                c.blend(xx, yy, glass, 0.58);
+            }
+        }
+    }
 
     for i in 0..n_bar {
         let bx = start_bx + i as f32 * 8.0;
@@ -1089,13 +1302,13 @@ fn draw_activity_bar(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
             STATE_ACTING | STATE_SPEAKING => {
                 let amp = (0.45 + 0.55 * (t * pal.speed * 6.0 + i as f32 * 0.85).sin().abs())
                     * (1.0 - center_d * 0.55);
-                amp.clamp(0.15, 1.0)
+                amp.clamp(0.18, 1.0)
             }
-            STATE_PAUSED | STATE_STOPPED => 0.32 * (1.0 - center_d * 0.4),
-            _ => (0.22 + 0.18 * (t * 2.1 - center_d * 2.5).sin().abs()).clamp(0.12, 0.55),
+            STATE_PAUSED | STATE_STOPPED => 0.42 * (1.0 - center_d * 0.4),
+            _ => (0.34 + 0.24 * (t * 2.1 - center_d * 2.5).sin().abs()).clamp(0.22, 0.70),
         };
         let bar_c = lerp_rgb(pal.dim, if level > 0.72 { pal.core } else { pal.mid }, level);
-        let alpha = 0.25 + 0.72 * level;
+        let alpha = 0.45 + 0.55 * level;
         let x0 = (bx * c.scale).floor() as i32;
         let x1 = ((bx + 5.0) * c.scale).ceil() as i32;
         for yy in y0..y1 {
@@ -1142,6 +1355,8 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     let tick_rot = t * pal.speed * 0.35;
     let glass_bg = scale_rgb(pal.dim, 0.32);
 
+    draw_backdrop_disc(c, cx, cy, 65.5, pal);
+
     let ring_max_y = ((136.0 * c.scale).ceil() as i32).min(c.h);
     for y in 0..ring_max_y {
         let ly = (y as f32 + 0.5) / c.scale;
@@ -1157,57 +1372,57 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
 
             if r < 63.0 {
                 let edge_fade = ((63.0 - r) / 14.0).clamp(0.0, 1.0);
-                c.blend(x, y, glass_bg, edge_fade * 0.28);
+                c.blend(x, y, glass_bg, edge_fade * 0.32);
             }
 
             if r < 46.0 && c.glow > 0.01 {
                 let k = 1.0 - r / 46.0;
-                c.blend(x, y, pal.mid, k * k * 0.22 * pulse * c.glow);
+                c.blend(x, y, pal.mid, k * k * 0.28 * pulse * c.glow);
             }
 
             let d_outer = (r - 60.0).abs();
-            if d_outer < 2.2 {
-                let aa = (1.0 - d_outer / 2.2).clamp(0.0, 1.0);
+            if d_outer < 2.6 {
+                let aa = (1.0 - d_outer / 2.6).clamp(0.0, 1.0);
                 let rel = (theta - outer_rot).rem_euclid(TAU);
                 let seg = rel % (TAU / 3.0);
                 if seg < 1.38 {
                     let seg_edge = (seg.min(1.38 - seg) / 0.14).clamp(0.0, 1.0);
-                    c.blend(x, y, pal.mid, aa * seg_edge * 0.90 * pulse);
+                    c.blend(x, y, pal.mid, aa * seg_edge * 0.98 * pulse);
                 }
             }
 
             let d_mid = (r - 53.5).abs();
-            if d_mid < 1.3 {
-                let aa = (1.0 - d_mid / 1.3).clamp(0.0, 1.0);
+            if d_mid < 1.55 {
+                let aa = (1.0 - d_mid / 1.55).clamp(0.0, 1.0);
                 let rel = (theta - inner_rot).rem_euclid(TAU);
                 let dash = rel % (TAU / 12.0);
-                if dash < 0.26 {
-                    let glow_c = lerp_rgb(pal.mid, pal.core, 0.35);
-                    c.blend(x, y, glow_c, aa * 0.72);
+                if dash < 0.28 {
+                    let glow_c = lerp_rgb(pal.mid, pal.core, 0.40);
+                    c.blend(x, y, glow_c, aa * 0.86);
                 }
             }
 
-            if c.show_ticks && (47.0..=50.0).contains(&r) {
+            if c.show_ticks && (46.8..=50.2).contains(&r) {
                 let rel = (theta - tick_rot).rem_euclid(TAU);
                 let step = TAU / 24.0;
                 let nearest = ((rel / step).round() * step) % TAU;
                 let d_ang = angle_diff(rel, nearest).abs() * r;
-                if d_ang < 0.95 {
-                    let aa = (1.0 - d_ang / 0.95).clamp(0.0, 1.0);
+                if d_ang < 1.1 {
+                    let aa = (1.0 - d_ang / 1.1).clamp(0.0, 1.0);
                     let major = ((rel / step).round() as i32) % 6 == 0;
                     c.blend(
                         x,
                         y,
                         if major { pal.core } else { pal.mid },
-                        aa * if major { 0.85 } else { 0.42 },
+                        aa * if major { 0.94 } else { 0.56 },
                     );
                 }
             }
 
             let d_in = (r - 43.0).abs();
-            if d_in < 1.1 {
-                let aa = (1.0 - d_in / 1.1).clamp(0.0, 1.0);
-                c.blend(x, y, pal.mid, aa * 0.55 * pulse);
+            if d_in < 1.35 {
+                let aa = (1.0 - d_in / 1.35).clamp(0.0, 1.0);
+                c.blend(x, y, pal.mid, aa * 0.72 * pulse);
             }
         }
     }
@@ -1217,7 +1432,7 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
     let cell = 4.6f32;
     let orb_origin_x = cx - center_i * cell;
     let orb_origin_y = cy - center_i * cell;
-    let dot_r = 1.65 * c.scale;
+    let dot_r = 1.85 * c.scale;
     let span = dot_r.ceil() as i32;
 
     for gy in 0..grid_n {
@@ -1231,14 +1446,14 @@ fn render_jarvis_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
             let norm = dist / 8.05;
             let seed = ((gx * 37 + gy * 17) as f32 * 0.73).sin();
             let wave = 0.5 + 0.5 * (t * pal.speed * 3.1 - dist * 0.72 + seed * 0.6).sin();
-            let energy = ((1.0 - norm * 0.78) * (0.45 + 0.55 * wave) * pulse).clamp(0.0, 1.0);
+            let energy = ((1.0 - norm * 0.72) * (0.50 + 0.50 * wave) * pulse).clamp(0.0, 1.0);
 
-            let dot_c = if energy > 0.68 {
-                lerp_rgb(pal.mid, pal.core, (energy - 0.68) / 0.32)
+            let dot_c = if energy > 0.65 {
+                lerp_rgb(pal.mid, pal.core, (energy - 0.65) / 0.35)
             } else {
-                lerp_rgb(pal.dim, pal.mid, energy / 0.68)
+                lerp_rgb(pal.dim, pal.mid, energy / 0.65)
             };
-            let dot_a = (0.30 + 0.70 * energy).clamp(0.0, 1.0);
+            let dot_a = (0.45 + 0.55 * energy).clamp(0.0, 1.0);
 
             let px_c = (orb_origin_x + gx as f32 * cell) * c.scale;
             let py_c = (orb_origin_y + gy as f32 * cell) * c.scale;
@@ -1378,8 +1593,8 @@ fn render_neon_ring(c: &mut Canvas<'_>, t: f32, pal: Palette) {
                 c.blend(x, y, pal.dim, halo * 0.45 * c.glow);
             }
 
-            if d_main < 1.9 {
-                let aa = (1.0 - d_main / 1.9).clamp(0.0, 1.0);
+            if d_main < 2.35 {
+                let aa = (1.0 - d_main / 2.35).clamp(0.0, 1.0);
                 let behind = (comet_ang - theta).rem_euclid(TAU);
                 let tail = if behind < 2.2 {
                     ((2.2 - behind) / 2.2).powf(1.8)
@@ -1387,16 +1602,16 @@ fn render_neon_ring(c: &mut Canvas<'_>, t: f32, pal: Palette) {
                     0.0
                 };
                 let col = lerp_rgb(pal.mid, pal.core, tail * 0.9);
-                c.blend(x, y, col, aa * (0.58 + 0.42 * tail));
+                c.blend(x, y, col, aa * (0.76 + 0.24 * tail));
             }
 
             let d_echo = (r - r_echo).abs();
-            if d_echo < 1.15 {
-                let aa = (1.0 - d_echo / 1.15).clamp(0.0, 1.0);
+            if d_echo < 1.35 {
+                let aa = (1.0 - d_echo / 1.35).clamp(0.0, 1.0);
                 let echo_pulse = if c.breathing {
-                    0.25 + 0.20 * (t * pal.speed * 2.4 + 1.1).sin()
+                    0.40 + 0.24 * (t * pal.speed * 2.4 + 1.1).sin()
                 } else {
-                    0.35
+                    0.50
                 };
                 c.blend(x, y, pal.mid, aa * echo_pulse);
             }
@@ -1687,11 +1902,11 @@ fn render_waveform_hud(c: &mut Canvas<'_>, mode: u8, t: f32, pal: Palette) {
             let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - corner_r;
             if sdf < 2.0 {
                 if sdf < 0.0 {
-                    c.blend(x, y, glass_bg, 0.56);
+                    c.blend(x, y, if c.backdrop { Rgb(6.0, 11.0, 18.0) } else { glass_bg }, if c.backdrop { 0.72 } else { 0.56 });
                 }
-                let rim = (1.0 - sdf.abs() / 1.6).clamp(0.0, 1.0);
+                let rim = (1.0 - sdf.abs() / 1.8).clamp(0.0, 1.0);
                 if rim > 0.0 {
-                    c.blend(x, y, pal.mid, rim * 0.72);
+                    c.blend(x, y, pal.mid, rim * 0.88);
                 }
             }
         }
@@ -1779,7 +1994,17 @@ pub fn render_overlay_frame(
         breathing: cfg.breathing,
         show_ticks: cfg.show_ticks,
         show_bar: cfg.show_bar,
+        backdrop: cfg.backdrop,
     };
+
+    if cfg.backdrop && matches!(cfg.style.as_str(), "arc" | "ring" | "orb" | "radar" | "matrix") {
+        let (bcx, bcy, br) = match cfg.style.as_str() {
+            "ring" => (BASE_W as f32 * 0.5, 76.0, 62.0),
+            "orb" => (BASE_W as f32 * 0.5, 76.0, 50.0),
+            _ => (BASE_W as f32 * 0.5, 68.0, 65.5),
+        };
+        draw_backdrop_disc(&mut c, bcx, bcy, br, pal);
+    }
 
     match cfg.style.as_str() {
         "arc" => render_arc_reactor(&mut c, mode, t, pal),
@@ -1983,8 +2208,13 @@ fn overlay_thread(
                 idle_since = Instant::now();
                 dim_mul = 1.0;
             } else if idle_since.elapsed() > Duration::from_secs(3) {
-                let target = cur_cfg.idle_dim.clamp(0.1, 1.0);
-                dim_mul += (target - dim_mul) * (dt * 4.0).clamp(0.0, 1.0);
+                let target_eff = cur_cfg
+                    .opacity
+                    .clamp(0.2, 1.0)
+                    .min(cur_cfg.idle_dim.clamp(0.1, 1.0))
+                    .max(0.1);
+                let target_mul = target_eff / cur_cfg.opacity.clamp(0.2, 1.0);
+                dim_mul += (target_mul - dim_mul) * (dt * 3.5).clamp(0.0, 1.0);
             } else {
                 dim_mul = 1.0;
             }
