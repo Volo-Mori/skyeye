@@ -40,9 +40,14 @@ def _req(method: str, path: str, payload: dict | None = None, use_auth: bool = T
 
 class SkyEyeV10Tests(unittest.TestCase):
     proc: subprocess.Popen | None = None
+    _ui_file = TOKEN_FILE.parent / "ui.json"
+    _had_ui_file: bool = False
+    _orig_ui_raw: str | None = None
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls._had_ui_file = cls._ui_file.exists()
+        cls._orig_ui_raw = cls._ui_file.read_text(encoding="utf-8") if cls._had_ui_file else None
         bin_override = os.environ.get("SKYEYE_BIN")
         cmd = [bin_override, "--no-overlay"] if bin_override else [sys.executable, str(ROOT / "daemon.py"), "--no-overlay"]
         cls.proc = subprocess.Popen(
@@ -72,6 +77,14 @@ class SkyEyeV10Tests(unittest.TestCase):
                 cls.proc.wait(timeout=4.0)
             except Exception:
                 cls.proc.kill()
+        if cls._had_ui_file and cls._orig_ui_raw is not None:
+            cls._ui_file.parent.mkdir(parents=True, exist_ok=True)
+            cls._ui_file.write_text(cls._orig_ui_raw, encoding="utf-8")
+        elif not cls._had_ui_file and cls._ui_file.exists():
+            try:
+                cls._ui_file.unlink()
+            except Exception:
+                pass
 
     def test_status_and_live_screen(self) -> None:
         _req("GET", "/status", use_auth=False)  # warm socket

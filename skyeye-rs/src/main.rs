@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -452,7 +452,12 @@ async fn main() {
         .route("/wait_change", post(handle_wait_change))
         .route("/act", post(handle_act))
         .route("/say", post(handle_say))
-        .route("/overlay", get(handle_get_overlay).post(handle_post_overlay))
+        .route(
+            "/overlay",
+            get(handle_get_overlay)
+                .post(handle_post_overlay)
+                .route_layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/pause", post(handle_pause))
         .route("/resume", post(handle_resume))
         .route("/stop", post(handle_stop))

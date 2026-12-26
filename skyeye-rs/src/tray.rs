@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -42,25 +42,33 @@ const OPACITY_PRESETS: [f32; 4] = [0.4, 0.6, 0.8, 1.0];
 #[derive(Clone)]
 pub struct TrayHandle {
     hwnd: Arc<AtomicIsize>,
+    running: Arc<AtomicBool>,
 }
 
 impl TrayHandle {
     pub fn disabled() -> Self {
         Self {
             hwnd: Arc::new(AtomicIsize::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn spawn(state: Arc<AppState>) -> Self {
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
+        let running = Arc::new(AtomicBool::new(true));
         let slot = Arc::clone(&hwnd_slot);
+        let run = Arc::clone(&running);
         let _ = thread::Builder::new()
             .name("skyeye-tray".to_string())
-            .spawn(move || tray_thread(state, slot));
-        Self { hwnd: hwnd_slot }
+            .spawn(move || tray_thread(state, slot, run));
+        Self {
+            hwnd: hwnd_slot,
+            running,
+        }
     }
 
     pub fn stop(&self) {
+        self.running.store(false, Ordering::Release);
         let raw = self.hwnd.swap(0, Ordering::AcqRel);
         if raw != 0 {
             unsafe {
@@ -72,6 +80,8 @@ impl TrayHandle {
 
 struct TrayCtx {
     state: Arc<AppState>,
+    nid: NOTIFYICONDATAW,
+    icon_added: bool,
 }
 
 unsafe fn create_skyeye_tray_icon() -> HICON {
@@ -379,10 +389,33 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE_TRAY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *mut TrayCtx;
+            if !ptr.is_null() && (*ptr).icon_added {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &(*ptr).nid);
+                (*ptr).icon_added = false;
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *mut TrayCtx;
+            if !ptr.is_null() {
+                if (*ptr).icon_added {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &(*ptr).nid);
+                    (*ptr).icon_added = false;
+                }
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    0,
+                );
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -390,7 +423,7 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-fn tray_thread(state: Arc<AppState>, hwnd_slot: Arc<AtomicIsize>) {
+fn tray_thread(state: Arc<AppState>, hwnd_slot: Arc<AtomicIsize>, running: Arc<AtomicBool>) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name = w!("SkyEyeTrayV2");
@@ -419,15 +452,6 @@ fn tray_thread(state: Arc<AppState>, hwnd_slot: Arc<AtomicIsize>) {
             return;
         };
 
-        let ctx = Box::new(TrayCtx { state });
-        let ctx_ptr = Box::into_raw(ctx);
-        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            ctx_ptr as isize,
-        );
-        hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
-
         let hicon = create_skyeye_tray_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -442,19 +466,43 @@ fn tray_thread(state: Arc<AppState>, hwnd_slot: Arc<AtomicIsize>) {
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = ch;
         }
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let ctx = Box::new(TrayCtx {
+            state,
+            nid,
+            icon_added: false,
+        });
+        let ctx_ptr = Box::into_raw(ctx);
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ctx_ptr as isize,
+        );
+        hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
+
+        if running.load(Ordering::Acquire) {
+            (*ctx_ptr).icon_added = Shell_NotifyIconW(NIM_ADD, &(*ctx_ptr).nid).as_bool();
+            let mut msg = MSG::default();
+            while running.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (*ctx_ptr).icon_added {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &(*ctx_ptr).nid);
+            (*ctx_ptr).icon_added = false;
+        }
+        hwnd_slot.store(0, Ordering::Release);
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            0,
+        );
+        let _ = DestroyWindow(hwnd);
         if !hicon.is_invalid() {
             let _ = DestroyIcon(hicon);
         }
-        hwnd_slot.store(0, Ordering::Release);
         drop(Box::from_raw(ctx_ptr));
     }
 }

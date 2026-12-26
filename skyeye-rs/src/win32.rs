@@ -403,7 +403,10 @@ unsafe extern "system" fn find_richedit_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 fn find_foreground_richedit() -> Option<HWND> {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() {
+        if fg.0.is_null() || !is_window_responsive(fg, 150) {
+            return None;
+        }
+        if !SELF_ELEVATED.load(Ordering::Relaxed) && is_window_elevated(fg.0 as isize) {
             return None;
         }
         let mut found: isize = 0;
@@ -421,13 +424,19 @@ fn find_foreground_richedit() -> Option<HWND> {
 }
 
 /// Paced Unicode typing via SendInput (zero clipboard clobber).
-/// On Win11 Notepad (RichEditD2DPT inside WinUI 3), posts WM_CHAR directly to the
+/// On Win11 Notepad (RichEditD2DPT inside WinUI 3), sends EM_REPLACESEL directly to the
 /// visible editor child to avoid the known Win11 KEYEVENTF_UNICODE drop/repeat bug.
 /// Defaults to safe pacing (16 UTF-16 units/chunk, 5 ms between chunks, 15 ms after newlines).
 /// Pass `fast = true` for unpaced 256-unit bursts.
 pub fn type_unicode_opts(text: &str, fast: bool, chunk_size: Option<usize>) -> bool {
     if text.is_empty() {
         return true;
+    }
+    if !SELF_ELEVATED.load(Ordering::Relaxed) {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && is_window_elevated(fg.0 as isize) {
+            return false;
+        }
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
 

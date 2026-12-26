@@ -144,12 +144,18 @@ fn config_path() -> PathBuf {
     base.join("SkyEye").join("ui.json")
 }
 
+const MAX_UI_JSON_BYTES: u64 = 64 * 1024;
+
 fn load_or_create_config() -> OverlayConfig {
     let path = config_path();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<OverlayConfig>(&raw) {
-            cfg.sanitize();
-            return cfg;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() <= MAX_UI_JSON_BYTES {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(mut cfg) = serde_json::from_str::<OverlayConfig>(&raw) {
+                    cfg.sanitize();
+                    return cfg;
+                }
+            }
         }
     }
     let cfg = OverlayConfig::default();
@@ -163,7 +169,10 @@ fn save_config(cfg: &OverlayConfig) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(&path, json);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
