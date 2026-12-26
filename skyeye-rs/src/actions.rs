@@ -143,12 +143,38 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
             "focus_window" | "close_window" => {
                 let mut target_hwnd = act_hwnd;
                 let mut matched_title = String::new();
-                if target_hwnd == 0 && !act_win.is_empty() {
-                    if let Some(w) = win32::find_window_by_title(act_win) {
-                        target_hwnd = w.hwnd;
-                        matched_title = w.title;
+                let timeout_ms = act.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(1500);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+                let ok = if op == "focus_window" {
+                    let mut focused = false;
+                    loop {
+                        if target_hwnd == 0 && !act_win.is_empty() {
+                            if let Some(w) = win32::find_window_by_title(act_win) {
+                                target_hwnd = w.hwnd;
+                                matched_title = w.title;
+                            }
+                        }
+                        if target_hwnd != 0 && win32::focus_hwnd(target_hwnd) {
+                            focused = true;
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                }
+                    focused
+                } else {
+                    if target_hwnd == 0 && !act_win.is_empty() {
+                        if let Some(w) = win32::find_window_by_title(act_win) {
+                            target_hwnd = w.hwnd;
+                            matched_title = w.title;
+                        }
+                    }
+                    target_hwnd != 0 && win32::close_hwnd(target_hwnd)
+                };
+
                 if target_hwnd == 0 {
                     results.push(json!({
                         "index": idx,
@@ -159,11 +185,6 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
                     }));
                     break;
                 }
-                let ok = if op == "focus_window" {
-                    win32::focus_hwnd(target_hwnd)
-                } else {
-                    win32::close_hwnd(target_hwnd)
-                };
                 json!({ "index": idx, "op": op, "ok": ok, "hwnd": target_hwnd, "title": matched_title })
             }
             "click" | "double_click" | "right_click" => {
@@ -185,8 +206,13 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
             }
             "type" => {
                 let text = act.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let ok = win32::type_unicode(text);
-                json!({ "index": idx, "op": op, "ok": ok, "chars": text.chars().count() })
+                let fast = act.get("fast").and_then(|v| v.as_bool()).unwrap_or(false);
+                let chunk_size = act
+                    .get("chunk_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let ok = win32::type_unicode_opts(text, fast, chunk_size);
+                json!({ "index": idx, "op": op, "ok": ok, "chars": text.chars().count(), "fast": fast })
             }
             "hotkey" => {
                 let (keys, combo_str): (Vec<String>, String) =

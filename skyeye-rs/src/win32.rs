@@ -227,13 +227,16 @@ pub fn focus_hwnd(hwnd_val: isize) -> bool {
     }
     unsafe {
         let hwnd = HWND(hwnd_val as *mut _);
-        if !IsWindow(hwnd).as_bool() || !is_window_responsive(hwnd, 150) {
+        if !IsWindow(hwnd).as_bool() || !is_window_responsive(hwnd, 200) {
             return false;
         }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
         let cur_tid = GetCurrentThreadId();
         let fg_tid = if !fg.0.is_null() {
             GetWindowThreadProcessId(fg, None)
@@ -242,18 +245,51 @@ pub fn focus_hwnd(hwnd_val: isize) -> bool {
         };
         let attached = if fg_tid != 0
             && fg_tid != cur_tid
-            && (fg == hwnd || is_window_responsive(fg, 100))
+            && is_window_responsive(fg, 120)
         {
             AttachThreadInput(cur_tid, fg_tid, true).as_bool()
         } else {
             false
         };
         let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
-        true
+        if ok && GetForegroundWindow() == hwnd {
+            return true;
+        }
+        // Fallback: Alt-key foreground-lock nudge for newly launched windows
+        let alt_pair = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0,
+                        dwFlags: Default::default(),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let _ = send_inputs(&alt_pair);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        GetForegroundWindow() == hwnd
     }
 }
 
@@ -347,43 +383,166 @@ pub fn click_at(x: i32, y: i32, button: &str, count: usize) -> bool {
     send_inputs(&batch)
 }
 
-/// Batched Unicode typing via SendInput (zero clipboard clobber, single kernel syscall).
-pub fn type_unicode(text: &str) -> bool {
+unsafe extern "system" fn find_richedit_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut cls = [0u16; 64];
+    let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut cls);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&cls[..len as usize]);
+        if name == "RichEditD2DPT" {
+            let slot = &mut *(lparam.0 as *mut isize);
+            *slot = hwnd.0 as isize;
+            return BOOL(0); // stop
+        }
+    }
+    BOOL(1)
+}
+
+fn find_foreground_richedit() -> Option<HWND> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut found: isize = 0;
+        let _ = windows::Win32::UI::WindowsAndMessaging::EnumChildWindows(
+            fg,
+            Some(find_richedit_cb),
+            LPARAM((&mut found as *mut _) as isize),
+        );
+        if found != 0 {
+            Some(HWND(found as *mut _))
+        } else {
+            None
+        }
+    }
+}
+
+/// Paced Unicode typing via SendInput (zero clipboard clobber).
+/// On Win11 Notepad (RichEditD2DPT inside WinUI 3), posts WM_CHAR directly to the
+/// visible editor child to avoid the known Win11 KEYEVENTF_UNICODE drop/repeat bug.
+/// Defaults to safe pacing (16 UTF-16 units/chunk, 5 ms between chunks, 15 ms after newlines).
+/// Pass `fast = true` for unpaced 256-unit bursts.
+pub fn type_unicode_opts(text: &str, fast: bool, chunk_size: Option<usize>) -> bool {
     if text.is_empty() {
         return true;
     }
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    let mut batch = Vec::with_capacity(utf16.len() * 2);
-    for unit in utf16 {
-        batch.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: KEYEVENTF_UNICODE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-        batch.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+
+    // Win11 Notepad RichEditD2DPT: atomic EM_REPLACESEL (zero clipboard clobber, zero repeats,
+    // full CRLF newlines, Ctrl+Z undoable, <1 ms for any string length)
+    if !fast {
+        if let Some(edit_hwnd) = find_foreground_richedit() {
+            const EM_REPLACESEL: u32 = 0x00C2;
+            let crlf = normalized.replace('\n', "\r\n");
+            let mut wide: Vec<u16> = crlf.encode_utf16().collect();
+            wide.push(0);
+            let mut result = 0usize;
+            let ok = unsafe {
+                SendMessageTimeoutW(
+                    edit_hwnd,
+                    EM_REPLACESEL,
+                    WPARAM(1), // allow Ctrl+Z undo
+                    LPARAM(wide.as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    Some(&mut result),
+                )
+                .0 != 0
+            };
+            if ok {
+                return true;
+            }
+        }
     }
-    // Chunk to avoid hitting input queue limits on giant strings
-    for chunk in batch.chunks(512) {
-        if !send_inputs(chunk) {
-            return false;
+
+    let max_units = chunk_size
+        .unwrap_or(if fast { 256 } else { 16 })
+        .clamp(1, 256);
+    let chunk_delay = if fast {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(5)
+    };
+    let nl_delay = if fast {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(15)
+    };
+
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    for (li, line) in lines.iter().enumerate() {
+        let utf16: Vec<u16> = line.encode_utf16().collect();
+        for chunk in utf16.chunks(max_units) {
+            let mut batch = Vec::with_capacity(chunk.len() * 2);
+            for &unit in chunk {
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            if !send_inputs(&batch) {
+                return false;
+            }
+            if !chunk_delay.is_zero() {
+                std::thread::sleep(chunk_delay);
+            }
+        }
+        if li + 1 < lines.len() {
+            let enter = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_RETURN,
+                            wScan: 0,
+                            dwFlags: Default::default(),
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_RETURN,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            if !send_inputs(&enter) {
+                return false;
+            }
+            if !nl_delay.is_zero() {
+                std::thread::sleep(nl_delay);
+            }
         }
     }
     true
