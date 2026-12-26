@@ -21,3 +21,7 @@ FastUIA.exe
 # Misc temp files
 *.tmp
 *.log
+
+# Rust build artifacts
+skyeye-rs/target/
+target/

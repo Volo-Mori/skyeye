@@ -1,0 +1,483 @@
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Serialize;
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, SendInput, VIRTUAL_KEY,
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
+    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetTopWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindow, WM_CLOSE, WM_NULL, WS_EX_TOOLWINDOW,
+};
+
+static SELF_ELEVATED: AtomicBool = AtomicBool::new(false);
+
+pub fn init_dpi_and_elevation() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let pid = GetCurrentProcessId();
+        SELF_ELEVATED.store(is_pid_elevated(pid), Ordering::SeqCst);
+    }
+}
+
+pub fn screen_size() -> (i32, i32) {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1);
+        (w, h)
+    }
+}
+
+pub fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        (x, y, w, h)
+    }
+}
+
+pub fn get_cursor_pos() -> (i32, i32) {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            (pt.x, pt.y)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+fn is_pid_elevated(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut token = HANDLE::default();
+        let ok_tok = OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok();
+        let mut elevated = false;
+        if ok_tok {
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok_info = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            elevated = ok_info && elev.TokenIsElevated != 0;
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(hproc);
+        elevated
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_window_elevated(hwnd_val: isize) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd_val as *mut _), Some(&mut pid));
+        is_pid_elevated(pid)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub elevated: bool,
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Vec<WindowInfo>);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    if copied <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buf[..copied as usize]);
+    let title_l = title.trim().to_ascii_lowercase();
+    if title_l.is_empty() || title_l.contains("fastuia.exe") {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let my_pid = GetCurrentProcessId();
+    if pid == my_pid && title_l == "tk" {
+        return BOOL(1);
+    }
+    out.push(WindowInfo {
+        hwnd: hwnd.0 as isize,
+        pid,
+        title,
+        elevated: is_pid_elevated(pid),
+    });
+    BOOL(1)
+}
+
+pub fn list_windows() -> Vec<WindowInfo> {
+    let mut out: Vec<WindowInfo> = Vec::with_capacity(32);
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_cb), LPARAM((&mut out as *mut _) as isize));
+    }
+    out
+}
+
+pub fn top_visible_non_self_hwnd() -> isize {
+    unsafe {
+        let my_pid = GetCurrentProcessId();
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid != my_pid {
+                return fg.0 as isize;
+            }
+        }
+        let mut hwnd = GetTopWindow(None).unwrap_or_default();
+        let mut seen = 0;
+        while !hwnd.0.is_null() && seen < 256 {
+            seen += 1;
+            if IsWindowVisible(hwnd).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != my_pid {
+                    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    if (ex & WS_EX_TOOLWINDOW.0 as i32) == 0 && GetWindowTextLengthW(hwnd) > 0 {
+                        return hwnd.0 as isize;
+                    }
+                }
+            }
+            hwnd = windows::Win32::UI::WindowsAndMessaging::GetWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GW_HWNDNEXT,
+            )
+            .unwrap_or_default();
+        }
+        0
+    }
+}
+
+pub fn find_window_by_title(substr: &str) -> Option<WindowInfo> {
+    let needle = substr.to_ascii_lowercase();
+    list_windows()
+        .into_iter()
+        .find(|w| w.title.to_ascii_lowercase().contains(&needle))
+}
+
+fn is_window_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
+    unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut result = 0usize;
+        let ret = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            Some(&mut result),
+        );
+        ret.0 != 0
+    }
+}
+
+pub fn focus_hwnd(hwnd_val: isize) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut _);
+        if !IsWindow(hwnd).as_bool() || !is_window_responsive(hwnd, 150) {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = if fg_tid != 0
+            && fg_tid != cur_tid
+            && (fg == hwnd || is_window_responsive(fg, 100))
+        {
+            AttachThreadInput(cur_tid, fg_tid, true).as_bool()
+        } else {
+            false
+        };
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        true
+    }
+}
+
+pub fn close_hwnd(hwnd_val: isize) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(HWND(hwnd_val as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+fn to_abs_coords(x: i32, y: i32) -> (i32, i32) {
+    let (vx, vy, vw, vh) = virtual_screen_rect();
+    let nx = (((x - vx) as f64 * 65535.0) / ((vw - 1).max(1) as f64)).round() as i32;
+    let ny = (((y - vy) as f64 * 65535.0) / ((vh - 1).max(1) as f64)).round() as i32;
+    (nx.clamp(0, 65535), ny.clamp(0, 65535))
+}
+
+fn send_inputs(inputs: &[INPUT]) -> bool {
+    if inputs.is_empty() {
+        return true;
+    }
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 }
+}
+
+pub fn move_mouse(x: i32, y: i32) -> bool {
+    let (dx, dy) = to_abs_coords(x, y);
+    let inp = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: windows::Win32::UI::Input::KeyboardAndMouse::MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    send_inputs(&[inp])
+}
+
+pub fn click_at(x: i32, y: i32, button: &str, count: usize) -> bool {
+    let (dx, dy) = to_abs_coords(x, y);
+    let (down_flag, up_flag) = match button.to_ascii_lowercase().as_str() {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    };
+    let mut batch = Vec::with_capacity(1 + count * 2);
+    batch.push(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: windows::Win32::UI::Input::KeyboardAndMouse::MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    for _ in 0..count {
+        batch.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: windows::Win32::UI::Input::KeyboardAndMouse::MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: down_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        batch.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: windows::Win32::UI::Input::KeyboardAndMouse::MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: up_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    send_inputs(&batch)
+}
+
+/// Batched Unicode typing via SendInput (zero clipboard clobber, single kernel syscall).
+pub fn type_unicode(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let mut batch = Vec::with_capacity(utf16.len() * 2);
+    for unit in utf16 {
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    // Chunk to avoid hitting input queue limits on giant strings
+    for chunk in batch.chunks(512) {
+        if !send_inputs(chunk) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn lookup_vk(name: &str) -> Option<VIRTUAL_KEY> {
+    let k = name.trim().to_ascii_lowercase();
+    let vk = match k.as_str() {
+        "ctrl" | "control" => VK_CONTROL,
+        "alt" | "menu" => VK_MENU,
+        "shift" => VK_SHIFT,
+        "win" | "windows" | "super" | "meta" | "lwin" => VK_LWIN,
+        "enter" | "return" => VK_RETURN,
+        "tab" => VK_TAB,
+        "esc" | "escape" => VK_ESCAPE,
+        "space" => VK_SPACE,
+        "backspace" | "bksp" | "back" => VK_BACK,
+        "delete" | "del" => VK_DELETE,
+        "insert" | "ins" => VK_INSERT,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" | "pgup" => VK_PRIOR,
+        "pagedown" | "pgdn" => VK_NEXT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "capslock" | "caps" => VK_CAPITAL,
+        "f1" => VK_F1,
+        "f2" => VK_F2,
+        "f3" => VK_F3,
+        "f4" => VK_F4,
+        "f5" => VK_F5,
+        "f6" => VK_F6,
+        "f7" => VK_F7,
+        "f8" => VK_F8,
+        "f9" => VK_F9,
+        "f10" => VK_F10,
+        "f11" => VK_F11,
+        "f12" => VK_F12,
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_alphanumeric() {
+                VIRTUAL_KEY(b.to_ascii_uppercase() as u16)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(vk)
+}
+
+pub fn send_hotkey(keys: &[String]) -> Result<(), String> {
+    if keys.is_empty() {
+        return Err("empty hotkey".to_string());
+    }
+    let mut vks = Vec::with_capacity(keys.len());
+    for k in keys {
+        let vk = lookup_vk(k).ok_or_else(|| format!("unknown key: {k}"))?;
+        vks.push(vk);
+    }
+    let mut batch = Vec::with_capacity(vks.len() * 2);
+    for &vk in &vks {
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    for &vk in vks.iter().rev() {
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    if send_inputs(&batch) {
+        Ok(())
+    } else {
+        Err("SendInput failed".to_string())
+    }
+}
