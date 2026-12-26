@@ -13,7 +13,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW,
     RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
@@ -60,6 +60,7 @@ pub struct XrayOverlay {
 pub struct AnnotateHandle {
     items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>,
     xray: Arc<Mutex<Option<XrayOverlay>>>,
+    capture_visible: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
 }
@@ -69,6 +70,7 @@ impl AnnotateHandle {
         Self {
             items: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
             xray: Arc::new(Mutex::new(None)),
+            capture_visible: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -77,20 +79,29 @@ impl AnnotateHandle {
     pub fn spawn() -> Self {
         let items = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let xray = Arc::new(Mutex::new(None));
+        let capture_visible = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
         let next_id = Arc::new(AtomicU64::new(1));
         let it = Arc::clone(&items);
         let xr = Arc::clone(&xray);
+        let cv_flag = Arc::clone(&capture_visible);
         let run = Arc::clone(&running);
         let _ = thread::Builder::new()
             .name("skyeye-annotate".to_string())
-            .spawn(move || annotate_thread(it, xr, run));
+            .spawn(move || annotate_thread(it, xr, cv_flag, run));
         Self {
             items,
             xray,
+            capture_visible,
             running,
             next_id,
         }
+    }
+
+    pub fn set_capture_visible(&self, visible: bool) {
+        self.capture_visible.store(visible, Ordering::SeqCst);
+        let (_, cv) = &*self.items;
+        cv.notify_one();
     }
 
     pub fn set_xray(&self, data: Option<XrayOverlay>) {
@@ -340,6 +351,7 @@ fn draw_xray_overlay(buf: &mut [u8], sw: i32, sh: i32, xr: &XrayOverlay) {
 fn annotate_thread(
     items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>,
     xray: Arc<Mutex<Option<XrayOverlay>>>,
+    capture_visible: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
 ) {
     unsafe {
@@ -377,7 +389,15 @@ fn annotate_thread(
             return;
         };
 
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let mut was_cap_vis = capture_visible.load(Ordering::SeqCst);
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if was_cap_vis {
+                WDA_NONE
+            } else {
+                WDA_EXCLUDEFROMCAPTURE
+            },
+        );
         let mut visible = false;
         let _ = ShowWindow(hwnd, SW_HIDE);
 
@@ -414,6 +434,19 @@ fn annotate_thread(
             while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            let want_cv = capture_visible.load(Ordering::SeqCst);
+            if want_cv != was_cap_vis {
+                was_cap_vis = want_cv;
+                let _ = SetWindowDisplayAffinity(
+                    hwnd,
+                    if want_cv {
+                        WDA_NONE
+                    } else {
+                        WDA_EXCLUDEFROMCAPTURE
+                    },
+                );
             }
 
             let (snapshot, xr_snap) = {

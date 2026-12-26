@@ -18,8 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -385,7 +385,15 @@ fn radial_thread(
         ) else {
             return;
         };
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let mut was_cap_vis = state.overlay.is_capture_visible();
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if was_cap_vis {
+                WDA_NONE
+            } else {
+                WDA_EXCLUDEFROMCAPTURE
+            },
+        );
         let _ = ShowWindow(hwnd, SW_HIDE);
 
         let wnd_state = Box::new(PieWndState {
@@ -458,6 +466,19 @@ fn radial_thread(
             st.clicked_wedge = None;
             st.close_requested = false;
             st.hover_wedge = None;
+
+            let want_cv = state.overlay.is_capture_visible();
+            if want_cv != was_cap_vis {
+                was_cap_vis = want_cv;
+                let _ = SetWindowDisplayAffinity(
+                    hwnd,
+                    if want_cv {
+                        WDA_NONE
+                    } else {
+                        WDA_EXCLUDEFROMCAPTURE
+                    },
+                );
+            }
 
             state.radial_open.store(true, Ordering::SeqCst);
             let _ = SetWindowPos(

@@ -9,6 +9,14 @@
 **Fast, local, zero-API-key Windows desktop control for AI agents and humans — packed into a single 3.31 MB native Rust executable.**
 No Electron, no Tkinter, no .NET, and no Python runtime required for core desktop automation, MCP, X-Ray UIA inspection, smart macros, or the embedded Cockpit Studio.
 
+<p align="center">
+  <a href="https://github.com/Volo-Mori/skyeye/releases/download/v3.0.0/skyeye_v3_demo.mp4">
+    <img src="https://github.com/Volo-Mori/skyeye/releases/download/v3.0.0/skyeye_v3_demo.gif" alt="SkyEye v3.0.0 demo — 60 FPS physics orb, floating vector diagram, live X-Ray UIA inspector, and lossless Win11 Notepad typing" width="854" />
+  </a>
+  <br />
+  <sub><a href="https://github.com/Volo-Mori/skyeye/releases/download/v3.0.0/skyeye_v3_demo.mp4">Watch full 1080p 30 FPS demo (1.97 MB MP4)</a></sub>
+</p>
+
 ---
 
 ## Benchmarks (v1.0.0 Python + C# vs v3.0.0 Native Rust)
@@ -121,7 +129,7 @@ For continuous pure-RAM 30 FPS video + WASAPI loopback audio replays (`ddagrab` 
 - **Zero-Prompt Defaults & Physical Takeover:** `never_ask_approval: true`, `policy_mode: "auto"`, and `confirm_high_impact: false` by default for frictionless local automation; moving the physical mouse >30 px or pressing a key during `/act` immediately aborts (`paused_by_user`) and releases held modifiers. Double-`Esc` pauses globally. Optional `confirm` / `guide` modes and physical-only Confirm Pill are available in Studio/Tray.
 - **Credential & Path Protection:** `IsPassword` UIA fields are redacted to `"[REDACTED]"` in `/ui`, X-Ray, and logs, and skipped entirely during macro keystroke recording. Macro names enforce strict `[a-zA-Z0-9_-]` (no `..` traversal). Settings (`ui.json`), macros, and 5 MB rotating JSONL journals stay strictly under `%LOCALAPPDATA%\SkyEye\`.
 - **Hardened Self-Updater (`updater.rs`):** Strict default WinHTTP TLS validation (zero `SECURITY_FLAG_IGNORE_*` flags), manual redirect handling restricted to `api.github.com`, `github.com`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`, size caps, and fail-closed pure-Rust SHA-256 verification before binary swap.
-- **Capture-Invisible Overlays:** Every HUD, X-Ray, radial menu, annotation, Confirm Pill, and HUD card window sets `WDA_EXCLUDEFROMCAPTURE`.
+- **Capture-Invisible Overlays:** Every HUD, X-Ray, radial menu, annotation, Confirm Pill, and HUD card window sets `WDA_EXCLUDEFROMCAPTURE` by default (`capture_visible: false`, never persisted across restarts — flip `true` via `/overlay` only when recording a demo).
 
 ---
 

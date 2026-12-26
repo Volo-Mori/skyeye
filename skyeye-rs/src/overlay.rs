@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, GetWindowLongW, PM_REMOVE, PeekMessageW, RegisterClassW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -308,6 +308,7 @@ pub struct OverlayConfig {
     pub friction: f32,
     pub gravity: f32,
     pub launch_at_startup: bool,
+    pub capture_visible: bool,
     pub presets: BTreeMap<String, OverlayProfile>,
 }
 
@@ -449,6 +450,7 @@ pub struct OverlayPatch {
     pub gravity: Option<f32>,
     pub flick: Option<[f32; 2]>,
     pub launch_at_startup: Option<bool>,
+    pub capture_visible: Option<bool>,
     pub save_preset: Option<String>,
     pub load_preset: Option<String>,
     pub delete_preset: Option<String>,
@@ -538,6 +540,8 @@ fn load_or_create_config() -> OverlayConfig {
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(mut cfg) = serde_json::from_str::<OverlayConfig>(&raw) {
                     cfg.sanitize();
+                    // Never persist screen-capture exposure across restarts.
+                    cfg.capture_visible = false;
                     return cfg;
                 }
             }
@@ -753,11 +757,19 @@ impl OverlayHandle {
         cfg
     }
 
+    pub fn is_capture_visible(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.capture_visible)
+            .unwrap_or(false)
+    }
+
     pub fn update_config(&self, patch: OverlayPatch) -> Result<OverlayConfig, String> {
         let mut next = self.get_config();
 
         if patch.reset == Some(true) {
             next.apply_profile(&OverlayProfile::default());
+            next.capture_visible = false;
         }
 
         if let Some(name) = patch.load_preset {
@@ -980,6 +992,9 @@ impl OverlayHandle {
             next.launch_at_startup = startup;
         } else {
             next.launch_at_startup = win32::is_launch_at_startup();
+        }
+        if let Some(cv) = patch.capture_visible {
+            next.capture_visible = cv;
         }
 
         if let Some(del_name) = patch.delete_preset {
@@ -2461,7 +2476,15 @@ fn overlay_thread(ctx: OverlayThreadCtx) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, wnd_ptr as isize);
         ctx.hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
 
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let mut was_cap_vis = cur_cfg.capture_visible;
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if was_cap_vis {
+                WDA_NONE
+            } else {
+                WDA_EXCLUDEFROMCAPTURE
+            },
+        );
         let mut visible = cur_cfg.style != "off";
         let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
 
@@ -2531,6 +2554,17 @@ fn overlay_thread(ctx: OverlayThreadCtx) {
                 if want_visible != visible {
                     visible = want_visible;
                     let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                }
+                if cur_cfg.capture_visible != was_cap_vis {
+                    was_cap_vis = cur_cfg.capture_visible;
+                    let _ = SetWindowDisplayAffinity(
+                        hwnd,
+                        if was_cap_vis {
+                            WDA_NONE
+                        } else {
+                            WDA_EXCLUDEFROMCAPTURE
+                        },
+                    );
                 }
             }
 
@@ -2914,7 +2948,8 @@ mod tests {
         assert!(def.physics);
         assert!((def.bounciness - 0.78).abs() < 1e-5);
         assert!((def.friction - 0.985).abs() < 1e-5);
-        assert!(def.gravity.abs() < 1e-5);
+        assert!((def.gravity - 0.0).abs() < 1e-5);
+        assert!(!def.capture_visible);
 
         let handle = OverlayHandle::disabled();
         let clamped = handle

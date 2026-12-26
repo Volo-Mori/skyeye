@@ -18,8 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowLongW, GWLP_USERDATA, PM_REMOVE, PeekMessageW, RegisterClassW,
     SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowLongW,
     ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WDA_NONE, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -811,7 +811,15 @@ fn hud_card_thread(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, active_box as isize);
         hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
 
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let mut was_cap_vis = overlay.is_capture_visible();
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if was_cap_vis {
+                WDA_NONE
+            } else {
+                WDA_EXCLUDEFROMCAPTURE
+            },
+        );
         let mut visible = false;
         let _ = ShowWindow(hwnd, SW_HIDE);
 
@@ -866,6 +874,19 @@ fn hud_card_thread(
             let Some(card) = cur_card else {
                 continue;
             };
+
+            let want_cv = overlay.is_capture_visible();
+            if want_cv != was_cap_vis {
+                was_cap_vis = want_cv;
+                let _ = SetWindowDisplayAffinity(
+                    hwnd,
+                    if want_cv {
+                        WDA_NONE
+                    } else {
+                        WDA_EXCLUDEFROMCAPTURE
+                    },
+                );
+            }
 
             let want_ct = force_click_through.load(Ordering::SeqCst);
             if want_ct != was_ct {

@@ -127,6 +127,7 @@ impl AppState {
             .store(cfg.confirm_high_impact, Ordering::SeqCst);
         self.never_ask_approval
             .store(cfg.never_ask_approval, Ordering::SeqCst);
+        self.annotate.set_capture_visible(cfg.capture_visible);
         if let Ok(mut pm) = self.policy_mode.lock() {
             *pm = cfg.policy_mode;
         }
