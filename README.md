@@ -12,7 +12,7 @@ No Electron, no Tkinter, no .NET, and no Python runtime required for core deskto
 
 <p align="center">
   <a href="https://github.com/Volo-Mori/skyeye/releases/download/v3.0.0/skyeye_v3_demo.mp4">
-    <img src="https://github.com/Volo-Mori/skyeye/releases/download/v3.0.0/skyeye_v3_demo.gif" alt="SkyEye v3.0.0 demo — 60 FPS physics orb, floating vector diagram, live X-Ray UIA inspector, and lossless Win11 Notepad typing" width="854" />
+    <img src="assets/skyeye-hero.png" alt="SkyEye v3.0.0 — live X-Ray UIA inspector tooltip and floating 60 FPS JARVIS orb overlay" width="854" />
   </a>
   <br />
   <sub><a href="https://github.com/Volo-Mori/skyeye/releases/download/v3.0.0/skyeye_v3_demo.mp4">Watch full 1080p 30 FPS demo (1.97 MB MP4)</a></sub>
@@ -121,7 +121,8 @@ For continuous pure-RAM 30 FPS video + WASAPI loopback audio replays (`ddagrab` 
 
 ---
 
-## Security & Privacy Model
+<details>
+<summary><strong>Security &amp; Privacy Model</strong></summary>
 
 - **Loopback + Constant-Time Bearer Auth:** Bound strictly to `127.0.0.1:17777`; every protected endpoint verifies a per-session 256-bit Bearer token in constant time (`subtle::ConstantTimeEq`).
 - **Strict CSRF / Origin Isolation:**
@@ -131,6 +132,8 @@ For continuous pure-RAM 30 FPS video + WASAPI loopback audio replays (`ddagrab` 
 - **Credential & Path Protection:** `IsPassword` UIA fields are redacted to `"[REDACTED]"` in `/ui`, X-Ray, and logs, and skipped entirely during macro keystroke recording. Macro names enforce strict `[a-zA-Z0-9_-]` (no `..` traversal). Settings (`ui.json`), macros, and 5 MB rotating JSONL journals stay strictly under `%LOCALAPPDATA%\SkyEye\`.
 - **Hardened Self-Updater (`updater.rs`):** Strict default WinHTTP TLS validation (zero `SECURITY_FLAG_IGNORE_*` flags), manual redirect handling restricted to `api.github.com`, `github.com`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`, size caps, and fail-closed pure-Rust SHA-256 verification before binary swap.
 - **Capture-Invisible Overlays:** Every HUD, X-Ray, radial menu, annotation, Confirm Pill, and HUD card window sets `WDA_EXCLUDEFROMCAPTURE` by default (`capture_visible: false`, never persisted across restarts — flip `true` via `/overlay` only when recording a demo).
+
+</details>
 
 ---
 
@@ -146,7 +149,9 @@ cargo build --release
 .\target\release\skyeye.exe
 ```
 
-### Architecture (`skyeye-rs/src/`)
+<details>
+<summary><strong>Architecture (<code>skyeye-rs/src/</code>)</strong></summary>
+
 | File | Responsibility |
 |---|---|
 | `main.rs` | Hardened `axum` server, CSRF/auth middleware, SSE `/events`, CLI dispatch |
@@ -163,6 +168,8 @@ cargo build --release
 | `capture.rs` & `ocr.rs` | `BitBlt` + JPEG `/frame` and native WinRT OCR |
 | `confirm.rs`, `policy.rs`, `esc.rs` | Confirm Pill (opt-in), loop guard, double-`Esc`, physical takeover |
 | `journal.rs`, `tray.rs`, `cli.rs`, `mcp.rs`, `updater.rs` | JSONL audit log, Win32 tray, `doctor`/`connect`, 12-tool MCP, SHA-256 updater |
+
+</details>
 
 ### Running Tests
 ```powershell
