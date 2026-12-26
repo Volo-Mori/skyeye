@@ -1,0 +1,23 @@
+# Runtime captures & debug frames
+.frames/
+backups/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+
+# Auto-compiled UIA binary & hash
+FastUIA.exe
+.fastuia.sha256
+
+# Misc temp files
+*.tmp
+*.log

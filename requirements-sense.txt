@@ -1,0 +1,19 @@
+# SkyEye v1.0.0 skyeye-sense MCP server & capture dependencies (Windows 10/11)
+-r requirements.txt
+
+Pillow>=10.0
+PyAudioWPatch>=0.2.12
+mcp>=2.0
+
+# WinRT OCR dependencies
+winrt-runtime>=3.0
+winrt-Windows.Foundation>=3.0
+winrt-Windows.Foundation.Collections>=3.0
+winrt-Windows.Globalization>=3.0
+winrt-Windows.Graphics.Imaging>=3.0
+winrt-Windows.Media.Ocr>=3.0
+winrt-Windows.Storage.Streams>=3.0
+
+# Optional: local speech-to-text (Whisper) for audio replay transcripts
+faster-whisper>=1.1
+ctranslate2>=4.5
