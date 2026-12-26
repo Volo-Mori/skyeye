@@ -5,6 +5,7 @@
 [![Rust](https://img.shields.io/badge/Rust-native%20Win32%20%2B%20WinRT-orange?style=flat-square)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Binary Size](https://img.shields.io/badge/skyeye.exe-3.31%20MB-10b981?style=flat-square)](https://github.com/Volo-Mori/skyeye/releases/latest)
+[![Glama MCP server](https://glama.ai/mcp/servers/Volo-Mori/skyeye/badges/score.svg)](https://glama.ai/mcp/servers/Volo-Mori/skyeye)
 
 **Fast, local, zero-API-key Windows desktop control for AI agents and humans — packed into a single 3.31 MB native Rust executable.**
 No Electron, no Tkinter, no .NET, and no Python runtime required for core desktop automation, MCP, X-Ray UIA inspection, smart macros, or the embedded Cockpit Studio.
