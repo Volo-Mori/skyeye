@@ -4,8 +4,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_SUCCESS, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -14,23 +24,25 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, SendInput, VIRTUAL_KEY,
-    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
-    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_INSERT,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL,
-    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyboardState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    SendInput, ToUnicode, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10,
+    VK_F11, VK_F12, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetTopWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SW_RESTORE,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, WM_CLOSE, WM_NULL,
-    WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetTopWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SPI_GETWORKAREA,
+    SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    WM_CLOSE, WM_NULL, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
+use windows::core::w;
 
 static SELF_ELEVATED: AtomicBool = AtomicBool::new(false);
 static INJECTED_MOUSE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -753,5 +765,194 @@ pub fn send_hotkey(keys: &[String]) -> Result<(), String> {
         Ok(())
     } else {
         Err("SendInput failed".to_string())
+    }
+}
+
+pub fn set_clipboard_text(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * size_of::<u16>();
+    unsafe {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            return false;
+        };
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+fn hwnd_title(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..copied as usize])
+        }
+    }
+}
+
+pub fn window_at_point(x: i32, y: i32) -> (isize, String, [i32; 4], u32) {
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.0.is_null() {
+            return (0, String::new(), [0, 0, 0, 0], 0);
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let target = if root.0.is_null() { h } else { root };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        let title = hwnd_title(target);
+        let mut r = RECT::default();
+        let rect = if GetWindowRect(target, &mut r).is_ok() {
+            [r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)]
+        } else {
+            [0, 0, 0, 0]
+        };
+        (target.0 as isize, title, rect, pid)
+    }
+}
+
+pub fn active_window_title() -> String {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return String::new();
+        }
+        hwnd_title(fg)
+    }
+}
+
+pub fn vk_to_char(vk: u32, scan: u32) -> Option<String> {
+    let mut ks = [0u8; 256];
+    let mut buf = [0u16; 8];
+    unsafe {
+        if GetKeyboardState(&mut ks).is_err() {
+            return None;
+        }
+        let n = ToUnicode(vk, scan, Some(&ks), &mut buf, 0);
+        if n > 0 {
+            let s = String::from_utf16_lossy(&buf[..n as usize]);
+            if !s.is_empty() && !s.chars().any(|c| c.is_control()) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+pub fn vk_to_name(vk: u32) -> Option<String> {
+    let s = match VIRTUAL_KEY(vk as u16) {
+        VK_RETURN => "enter",
+        VK_TAB => "tab",
+        VK_ESCAPE => "esc",
+        VK_SPACE => "space",
+        VK_BACK => "backspace",
+        VK_DELETE => "delete",
+        VK_INSERT => "insert",
+        VK_HOME => "home",
+        VK_END => "end",
+        VK_PRIOR => "pageup",
+        VK_NEXT => "pagedown",
+        VK_UP => "up",
+        VK_DOWN => "down",
+        VK_LEFT => "left",
+        VK_RIGHT => "right",
+        VK_F1 => "f1",
+        VK_F2 => "f2",
+        VK_F3 => "f3",
+        VK_F4 => "f4",
+        VK_F5 => "f5",
+        VK_F6 => "f6",
+        VK_F7 => "f7",
+        VK_F8 => "f8",
+        VK_F9 => "f9",
+        VK_F10 => "f10",
+        VK_F11 => "f11",
+        VK_F12 => "f12",
+        _ => {
+            if (0x30..=0x5A).contains(&vk) {
+                return Some((vk as u8 as char).to_ascii_lowercase().to_string());
+            }
+            return None;
+        }
+    };
+    Some(s.to_string())
+}
+
+pub fn is_launch_at_startup() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let st = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        );
+        if st != ERROR_SUCCESS {
+            return false;
+        }
+        let mut cb = 0u32;
+        let q = RegQueryValueExW(hkey, w!("SkyEye"), None, None, None, Some(&mut cb));
+        let _ = RegCloseKey(hkey);
+        q == ERROR_SUCCESS && cb > 2
+    }
+}
+
+pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let st = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if st != ERROR_SUCCESS {
+            return Err(format!("RegOpenKeyExW failed: {:?}", st));
+        }
+        let res = if enabled {
+            let exe = std::env::current_exe()
+                .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                .map_err(|e| e.to_string())?;
+            let wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes =
+                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * size_of::<u16>());
+            let s = RegSetValueExW(hkey, w!("SkyEye"), 0, REG_SZ, Some(bytes));
+            if s == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("RegSetValueExW failed: {:?}", s))
+            }
+        } else {
+            let s = RegDeleteValueW(hkey, w!("SkyEye"));
+            if s == ERROR_SUCCESS || s.0 == 2 {
+                // ERROR_FILE_NOT_FOUND (2) is fine when already absent
+                Ok(())
+            } else {
+                Err(format!("RegDeleteValueW failed: {:?}", s))
+            }
+        };
+        let _ = RegCloseKey(hkey);
+        res
     }
 }

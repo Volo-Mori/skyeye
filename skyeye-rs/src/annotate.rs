@@ -45,8 +45,21 @@ struct AnnotationItem {
 }
 
 #[derive(Clone)]
+pub struct XrayOverlay {
+    pub rect: [i32; 4],
+    pub cursor: (i32, i32),
+    pub name: String,
+    pub control_type: String,
+    pub automation_id: String,
+    pub window: String,
+    pub password: bool,
+    pub copied_until: Option<Instant>,
+}
+
+#[derive(Clone)]
 pub struct AnnotateHandle {
     items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>,
+    xray: Arc<Mutex<Option<XrayOverlay>>>,
     running: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
 }
@@ -55,6 +68,7 @@ impl AnnotateHandle {
     pub fn disabled() -> Self {
         Self {
             items: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
+            xray: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -62,18 +76,29 @@ impl AnnotateHandle {
 
     pub fn spawn() -> Self {
         let items = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let xray = Arc::new(Mutex::new(None));
         let running = Arc::new(AtomicBool::new(true));
         let next_id = Arc::new(AtomicU64::new(1));
         let it = Arc::clone(&items);
+        let xr = Arc::clone(&xray);
         let run = Arc::clone(&running);
         let _ = thread::Builder::new()
             .name("skyeye-annotate".to_string())
-            .spawn(move || annotate_thread(it, run));
+            .spawn(move || annotate_thread(it, xr, run));
         Self {
             items,
+            xray,
             running,
             next_id,
         }
+    }
+
+    pub fn set_xray(&self, data: Option<XrayOverlay>) {
+        if let Ok(mut g) = self.xray.lock() {
+            *g = data;
+        }
+        let (_, cv) = &*self.items;
+        cv.notify_one();
     }
 
     pub fn add_box(
@@ -243,7 +268,80 @@ fn draw_click_ring(buf: &mut [u8], sw: i32, sh: i32, cx: i32, cy: i32, col: Rgb,
     }
 }
 
-fn annotate_thread(items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>, running: Arc<AtomicBool>) {
+fn draw_xray_overlay(buf: &mut [u8], sw: i32, sh: i32, xr: &XrayOverlay) {
+    let copied = xr.copied_until.map(|t| t > Instant::now()).unwrap_or(false);
+    let col = if copied {
+        Rgb(16.0, 185.0, 129.0)
+    } else if xr.password {
+        Rgb(245.0, 158.0, 11.0)
+    } else {
+        Rgb(34.0, 211.0, 238.0)
+    };
+    let head = if copied {
+        format!("COPIED /act STEP | {}", xr.control_type)
+    } else {
+        format!("{} ({}, {})", xr.control_type, xr.cursor.0, xr.cursor.1)
+    };
+    draw_box(buf, sw, sh, xr.rect, &head, col, 1.0);
+
+    if copied {
+        let [rx, ry, rw, rh] = xr.rect;
+        draw_click_ring(buf, sw, sh, rx + rw / 2, ry + rh / 2, col, 0.45);
+    }
+
+    // Multi-line frosted tooltip near rect
+    let tip_w = 320;
+    let tip_h = 104;
+    let [rx, ry, _rw, rh] = xr.rect;
+    let tx = (rx + 6).clamp(8, (sw - tip_w - 8).max(8));
+    let ty = if ry + rh + tip_h + 12 <= sh {
+        ry + rh + 8
+    } else {
+        (ry - tip_h - 8).clamp(8, (sh - tip_h - 8).max(8))
+    };
+    let bg = Rgb(11.0, 14.0, 20.0);
+    for yy in ty..(ty + tip_h).min(sh) {
+        for xx in tx..(tx + tip_w).min(sw) {
+            let edge = yy <= ty + 1 || yy >= ty + tip_h - 2 || xx <= tx + 1 || xx >= tx + tip_w - 2;
+            blend_px(buf, sw, sh, xx, yy, if edge { col } else { bg }, 0.92);
+        }
+    }
+    let lines = [
+        format!("Name: {}", if xr.name.is_empty() { "(none)" } else { &xr.name }),
+        format!("Type: {}   Pt: ({}, {})", xr.control_type, xr.cursor.0, xr.cursor.1),
+        format!("AutoId: {}", if xr.automation_id.is_empty() { "(none)" } else { &xr.automation_id }),
+        format!("Window: {}", if xr.window.is_empty() { "(unknown)" } else { &xr.window }),
+        "Ctrl+Shift+C / Middle-Click to copy /act JSON".to_string(),
+    ];
+    for (li, line) in lines.iter().enumerate() {
+        let tc = if li == 0 {
+            Rgb(240.0, 248.0, 255.0)
+        } else if li == 4 {
+            Rgb(148.0, 163.0, 184.0)
+        } else {
+            Rgb(186.0, 210.0, 232.0)
+        };
+        draw_text_premul(
+            buf,
+            sw,
+            sh,
+            TextDraw {
+                rect: [tx + 10, ty + 6 + (li as i32) * 19, tip_w - 20, 18],
+                text: line,
+                font_px: if li == 4 { 11 } else { 13 },
+                bold: li == 0,
+                rgb: tc,
+                alpha: 0.96,
+            },
+        );
+    }
+}
+
+fn annotate_thread(
+    items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>,
+    xray: Arc<Mutex<Option<XrayOverlay>>>,
+    running: Arc<AtomicBool>,
+) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name = w!("SkyEyeAnnotateV2");
@@ -318,7 +416,7 @@ fn annotate_thread(items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>, running: A
                 DispatchMessageW(&msg);
             }
 
-            let snapshot: Vec<AnnotationItem> = {
+            let (snapshot, xr_snap) = {
                 let (lock, cv) = &*items;
                 let mut guard = match lock.lock() {
                     Ok(g) => g,
@@ -326,7 +424,8 @@ fn annotate_thread(items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>, running: A
                 };
                 let now = Instant::now();
                 guard.retain(|it| now.duration_since(it.created) < it.duration);
-                if guard.is_empty() {
+                let xr_snap = xray.lock().ok().and_then(|g| g.clone());
+                if guard.is_empty() && xr_snap.is_none() {
                     if visible {
                         visible = false;
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -334,7 +433,7 @@ fn annotate_thread(items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>, running: A
                     let _ = cv.wait_timeout(guard, Duration::from_millis(250));
                     continue;
                 }
-                guard.clone()
+                (guard.clone(), xr_snap)
             };
 
             if !visible {
@@ -357,6 +456,9 @@ fn annotate_thread(items: Arc<(Mutex<Vec<AnnotationItem>>, Condvar)>, running: A
                         draw_click_ring(pixels, sw, sh, *cx, *cy, it.color, p);
                     }
                 }
+            }
+            if let Some(ref xr) = xr_snap {
+                draw_xray_overlay(pixels, sw, sh, xr);
             }
 
             let dst_pos = POINT { x: 0, y: 0 };

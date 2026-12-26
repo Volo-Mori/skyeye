@@ -600,6 +600,130 @@ class SkyEyeV10Tests(unittest.TestCase):
         h_clr = _req("POST", "/hud", {"mode": "clear"})
         self.assertTrue(h_clr["ok"])
 
+    def test_v30_wait_xray_macro_events_and_updater(self) -> None:
+        bin_override = os.environ.get("SKYEYE_BIN")
+        if not bin_override:
+            self.skipTest("v3.0.0 endpoints require Rust skyeye.exe")
+
+        # 1. Version & X-Ray toggle
+        st = _req("GET", "/status")
+        self.assertEqual(st.get("version"), "3.0.0")
+        self.assertTrue(st["never_ask_approval"])
+        xr1 = _req("POST", "/xray", {"enabled": True})
+        self.assertTrue(xr1["ok"])
+        self.assertTrue(xr1["enabled"])
+        xr_get = _req("GET", "/xray")
+        self.assertTrue(xr_get["enabled"])
+        xr0 = _req("POST", "/xray", {"enabled": False})
+        self.assertFalse(xr0["enabled"])
+
+        # 2. Event-driven wait_for_window & wait_for_ui
+        wins = _req("GET", "/windows")["windows"]
+        self.assertGreater(len(wins), 0)
+        live_title = wins[0]["title"][:24]
+        w_ok = _req(
+            "POST",
+            "/act",
+            {"actions": [{"op": "wait_for_window", "title": live_title, "timeout_ms": 1200}]},
+        )
+        self.assertTrue(w_ok["ok"])
+        self.assertTrue(w_ok["results"][0]["ok"])
+
+        w_miss = _req(
+            "POST",
+            "/act",
+            {"actions": [{"op": "wait_for_window", "title": "__SkyEye_NoSuchWindow_XYZ__", "timeout_ms": 80}]},
+        )
+        self.assertFalse(w_miss["results"][0]["ok"])
+        self.assertEqual(w_miss["results"][0]["error"], "wait_timeout")
+
+        ui_json = _req("GET", "/ui?format=json&max=40")
+        named = [it for it in ui_json.get("items", []) if it.get("name") and not it.get("password")]
+        if named:
+            target = named[0]
+            wu_ok = _req(
+                "POST",
+                "/act",
+                {
+                    "window": ui_json.get("window", ""),
+                    "actions": [{
+                        "op": "wait_for_ui",
+                        "name": target["name"][:20],
+                        "control_type": target["type"],
+                        "timeout_ms": 1200,
+                    }],
+                },
+            )
+            self.assertTrue(wu_ok["ok"])
+            self.assertTrue(wu_ok["results"][0]["ok"])
+            self.assertEqual(len(wu_ok["results"][0]["rect"]), 4)
+        else:
+            wu_to = _req(
+                "POST",
+                "/act",
+                {"actions": [{"op": "wait_for_ui", "name": "__SkyEye_Missing_UI__", "timeout_ms": 80}]},
+            )
+            self.assertEqual(wu_to["results"][0]["error"], "wait_timeout")
+
+        # 3. /macro/list & inline /macro/run
+        ml = _req("GET", "/macro/list")
+        self.assertTrue(ml["ok"])
+        self.assertFalse(ml["recording"])
+        self.assertIsInstance(ml["macros"], list)
+        mr = _req("POST", "/macro/run", {"steps": [], "speed": 2.0})
+        self.assertTrue(mr["ok"])
+        self.assertEqual(mr["executed"], 0)
+
+        # 4. /events SSE auth & Origin guard
+        with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+            urllib.request.urlopen(f"{BASE}/events", timeout=5)
+        try:
+            self.assertEqual(ctx_unauth.exception.code, 401)
+        finally:
+            ctx_unauth.exception.close()
+
+        tok = _load_token()
+        bad_sse = urllib.request.Request(
+            f"{BASE}/events",
+            headers={"Origin": "https://evil.com", "Authorization": f"Bearer {tok}"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+            urllib.request.urlopen(bad_sse, timeout=5)
+        try:
+            self.assertEqual(ctx_bad.exception.code, 403)
+        finally:
+            ctx_bad.exception.close()
+
+        ok_sse = urllib.request.Request(
+            f"{BASE}/events",
+            headers={
+                "Origin": BASE,
+                "Sec-Fetch-Site": "same-origin",
+                "Authorization": f"Bearer {tok}",
+            },
+        )
+        with urllib.request.urlopen(ok_sse, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            chunk = b""
+            for _ in range(10):
+                line = resp.readline()
+                chunk += line
+                if b"\"type\":\"hello\"" in chunk or b"\"version\":\"3.0.0\"" in chunk:
+                    break
+            self.assertIn(b"hello", chunk)
+
+        # 5. doctor --json & update --check
+        doc_p = subprocess.run([bin_override, "doctor", "--json"], capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(doc_p.returncode, 0)
+        self.assertEqual(json.loads(doc_p.stdout)["version"], "3.0.0")
+
+        upd_p = subprocess.run([bin_override, "update", "--check"], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(upd_p.returncode, 0, f"update --check failed: {upd_p.stderr} {upd_p.stdout}")
+        upd_j = json.loads(upd_p.stdout)
+        self.assertEqual(upd_j["current"], "3.0.0")
+        self.assertIn("update_available", upd_j)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

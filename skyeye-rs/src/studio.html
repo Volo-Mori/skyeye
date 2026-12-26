@@ -187,13 +187,15 @@
     <div class="brand">
       <div class="led"></div>
       <h1>SkyEye Cockpit</h1>
-      <span class="ver">v2.4.0</span>
+      <span class="ver">v3.0.0</span>
     </div>
     <div class="seg">
       <button id="tabStudio" class="active">Studio</button>
+      <button id="tabMacros">Macros</button>
       <button id="tabHud">HUD Output &amp; Diagrams</button>
       <button id="tabLog">Activity Log</button>
     </div>
+    <div id="telemetryPill" class="pill" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">SSE: idle</div>
     <div id="statusPill" class="pill">Connecting...</div>
   </header>
 
@@ -298,6 +300,49 @@
             </div>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Live X-Ray UIA Inspector</span>
+            <button id="xrayToggleBtn" class="tog"><span class="ind"></span><span>Off</span></button>
+          </div>
+          <div id="xrayMeta" style="font-family:var(--mono);font-size:11px;color:var(--muted);line-height:1.55;word-break:break-word">
+            Enable X-Ray and hover any window/control. Press Ctrl+Shift+C or Middle-Click to copy /act JSON.
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button id="xrayCopyBtn" class="mini">Copy /act JSON</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MACROS VIEW -->
+  <div id="viewMacros" style="display:none">
+    <div class="toolbar" style="margin-bottom:14px">
+      <button id="macroRecBtn" class="primary">Record Macro</button>
+      <input id="macroName" type="text" placeholder="macro name (e.g. notepad_flow)" style="width:200px">
+      <span style="font-size:11px;color:var(--muted)">Speed:</span>
+      <input id="macroSpeed" type="range" min="0.5" max="5.0" step="0.25" value="1.0" style="width:110px">
+      <span id="macroSpeedPill" class="num-pill">1.0x</span>
+      <div class="spacer"></div>
+      <button id="refreshMacroBtn">Refresh</button>
+    </div>
+    <div class="cockpit">
+      <div class="col-main">
+        <div class="card">
+          <div class="card-title"><span>Saved Macros (UIA-Resilient + Relative Coords)</span></div>
+          <div id="macrosList" class="feed"></div>
+        </div>
+      </div>
+      <div class="col-side">
+        <div class="card">
+          <div class="card-title">
+            <span>Live Capture / Step Editor</span>
+            <button id="runEditedMacroBtn" class="primary">Play Steps</button>
+          </div>
+          <textarea id="macroStepsEdit" style="min-height:220px;font-family:var(--mono);font-size:11px" placeholder="Recorded steps JSON appear here..."></textarea>
+        </div>
       </div>
     </div>
   </div>
@@ -367,6 +412,7 @@
   const PHYSICS_CHECKS = [["free_move", "Draggable Orb"], ["physics", "2D Bounce Physics"]];
   const VISUAL_CHECKS = [
     ["backdrop", "Frosted Backdrop"], ["click_rings", "Click Rings"],
+    ["launch_at_startup", "Launch at Startup"],
     ["physical_takeover", "Physical Takeover"], ["confirm_high_impact", "Confirm High-Impact"],
     ["breathing", "Breathing"], ["show_ticks", "Ticks"], ["show_bar", "Activity Bar"],
     ["action_flash", "Action Flash"], ["rgb_cycle", "RGB Cycle"]
@@ -382,6 +428,11 @@
   let journalRows = [];
   let previewMode = "idle";
   let previewBounce = 0;
+  let xrayOn = false;
+  let lastXray = null;
+  let macroRec = false;
+  let capturedSteps = [];
+  let sseController = null;
 
   const $ = id => document.getElementById(id);
   const pill = (txt, cls) => { const el = $("statusPill"); el.textContent = txt; el.className = "pill " + (cls || ""); };
@@ -725,20 +776,111 @@
     } catch (e) { pill(e.message, "err"); }
   }
 
+  function renderXray(target) {
+    const b = $("xrayToggleBtn");
+    b.className = "tog" + (xrayOn ? " on" : "");
+    b.innerHTML = `<span class="ind"></span><span>${xrayOn ? "Active (18 Hz)" : "Off"}</span>`;
+    if (target) {
+      lastXray = target;
+      $("xrayMeta").innerHTML =
+        `<b>Name:</b> ${target.name || "(none)"}<br>` +
+        `<b>Type:</b> ${target.control_type || "?"} @ (${target.x}, ${target.y})<br>` +
+        `<b>AutoId:</b> ${target.automation_id || "(none)"}<br>` +
+        `<b>Window:</b> ${target.window || "(unknown)"}`;
+    }
+  }
+
+  async function loadMacros() {
+    try {
+      const data = await api("GET", "/macro/list");
+      macroRec = !!data.recording;
+      $("macroRecBtn").textContent = macroRec ? "Stop & Save Macro" : "Record Macro";
+      $("macroRecBtn").className = macroRec ? "danger" : "primary";
+      const list = $("macrosList");
+      list.innerHTML = "";
+      (data.macros || []).forEach(m => {
+        const row = document.createElement("div");
+        row.className = "feed-item";
+        row.style.display = "flex"; row.style.alignItems = "center"; row.style.gap = "8px";
+        row.innerHTML = `<strong>${m.name}</strong><span class="ver">${m.steps} steps</span><div style="flex:1"></div>`;
+        const play = document.createElement("button");
+        play.className = "primary"; play.textContent = "Play";
+        play.onclick = async () => {
+          const sp = Number($("macroSpeed").value);
+          const r = await api("POST", "/macro/run", { name: m.name, speed: sp });
+          pill("Played " + m.name + " (" + r.executed + " steps, " + r.total_ms + " ms)", "ok");
+        };
+        const del = document.createElement("button");
+        del.className = "mini"; del.textContent = "Delete";
+        del.onclick = async () => { await api("POST", "/macro/delete", { name: m.name }); loadMacros(); };
+        row.append(play, del);
+        list.appendChild(row);
+      });
+    } catch (e) { pill(e.message, "err"); }
+  }
+
   function switchTab(name) {
     activeTab = name;
     $("viewStudio").style.display = name === "studio" ? "block" : "none";
+    $("viewMacros").style.display = name === "macros" ? "block" : "none";
     $("viewHud").style.display = name === "hud" ? "block" : "none";
     $("viewLog").style.display = name === "log" ? "block" : "none";
     $("tabStudio").classList.toggle("active", name === "studio");
+    $("tabMacros").classList.toggle("active", name === "macros");
     $("tabHud").classList.toggle("active", name === "hud");
     $("tabLog").classList.toggle("active", name === "log");
+    if (name === "macros") loadMacros();
     if (name === "hud") loadHudFeed();
     if (name === "log") loadJournal();
   }
   $("tabStudio").onclick = () => switchTab("studio");
+  $("tabMacros").onclick = () => switchTab("macros");
   $("tabHud").onclick = () => switchTab("hud");
   $("tabLog").onclick = () => switchTab("log");
+
+  $("xrayToggleBtn").onclick = async () => {
+    const res = await api("POST", "/xray", { enabled: !xrayOn });
+    xrayOn = !!res.enabled;
+    renderXray(lastXray);
+  };
+  $("xrayCopyBtn").onclick = () => {
+    if (!lastXray) return;
+    const step = {
+      op: "click", x: lastXray.x, y: lastXray.y,
+      window: lastXray.window, name: lastXray.name,
+      control_type: lastXray.control_type, automation_id: lastXray.automation_id
+    };
+    navigator.clipboard.writeText(JSON.stringify(step, null, 2));
+    pill("Copied /act JSON step", "ok");
+  };
+  $("macroSpeed").oninput = e => { $("macroSpeedPill").textContent = Number(e.target.value).toFixed(2) + "x"; };
+  $("refreshMacroBtn").onclick = loadMacros;
+  $("macroRecBtn").onclick = async () => {
+    if (!macroRec) {
+      capturedSteps = [];
+      $("macroStepsEdit").value = "[]";
+      await api("POST", "/macro/start", {});
+      macroRec = true;
+      $("macroRecBtn").textContent = "Stop & Save Macro";
+      $("macroRecBtn").className = "danger";
+      pill("Recording macro... perform actions now", "ok");
+    } else {
+      const name = $("macroName").value.trim() || undefined;
+      const res = await api("POST", "/macro/stop", { name, save: true });
+      macroRec = false;
+      $("macroStepsEdit").value = JSON.stringify((res.macro && res.macro.steps) || [], null, 2);
+      loadMacros();
+      pill("Saved macro: " + res.name, "ok");
+    }
+  };
+  $("runEditedMacroBtn").onclick = async () => {
+    try {
+      const steps = JSON.parse($("macroStepsEdit").value || "[]");
+      const sp = Number($("macroSpeed").value);
+      const r = await api("POST", "/macro/run", { steps, speed: sp });
+      pill("Played edited steps (" + r.executed + " in " + r.total_ms + " ms)", "ok");
+    } catch (e) { pill("Invalid steps JSON: " + e.message, "err"); }
+  };
 
   $("flickBtn").onclick = () => {
     const vx = (Math.random() > 0.5 ? 1 : -1) * (900 + Math.random() * 900);
@@ -760,11 +902,61 @@
   $("autoLogBtn").onclick = () => { autoLog = !autoLog; $("autoLogBtn").classList.toggle("on", autoLog); };
   $("copyJsonlBtn").onclick = () => navigator.clipboard.writeText(journalRows.map(e => JSON.stringify(e)).join("\n"));
 
-  setInterval(() => {
-    if (!token) return;
-    if (activeTab === "log" && autoLog) loadJournal();
-    if (activeTab === "hud") loadHudFeed();
-  }, 2000);
+  async function connectEvents() {
+    if (sseController) sseController.abort();
+    sseController = new AbortController();
+    try {
+      const res = await fetch("/events", {
+        headers: { "Authorization": "Bearer " + token },
+        signal: sseController.signal
+      });
+      if (!res.ok || !res.body) return;
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          const dataLine = block.split("\n").find(l => l.startsWith("data:"));
+          if (!dataLine) continue;
+          try {
+            const ev = JSON.parse(dataLine.slice(5).trim());
+            if (ev.type === "hello") {
+              xrayOn = !!ev.xray_enabled; macroRec = !!ev.macro_recording;
+              renderXray(lastXray);
+              $("telemetryPill").textContent = ev.window ? ("Win: " + ev.window.slice(0, 26)) : "SSE Live";
+              $("telemetryPill").className = "pill ok";
+            } else if (ev.type === "window") {
+              $("telemetryPill").textContent = "Win: " + String(ev.title || "").slice(0, 26);
+            } else if (ev.type === "act") {
+              $("telemetryPill").textContent = "Act: " + Number(ev.total_ms || 0).toFixed(1) + " ms";
+              if (activeTab === "log" && autoLog) loadJournal();
+            } else if (ev.type === "xray_state") {
+              xrayOn = !!ev.enabled; renderXray(lastXray);
+            } else if (ev.type === "xray") {
+              renderXray(ev);
+              if (ev.copied) pill("Copied /act click JSON to clipboard", "ok");
+            } else if (ev.type === "macro") {
+              if (ev.action === "step" && ev.step) {
+                capturedSteps.push(ev.step);
+                $("macroStepsEdit").value = JSON.stringify(capturedSteps, null, 2);
+              } else if (activeTab === "macros") {
+                loadMacros();
+              }
+            } else if (ev.type === "hud" && activeTab === "hud") {
+              loadHudFeed();
+            } else if (ev.type === "overlay" && state && ev.style) {
+              state.config = ev; render();
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+  }
 
   $("accentPicker").oninput = e => patchOverlay({ accent: e.target.value, reactive_preset: "theme" }, false);
   $("accentText").onchange = e => patchOverlay({ accent: e.target.value.trim() || null, reactive_preset: "theme" }, true);
@@ -785,8 +977,12 @@
   async function init() {
     try {
       state = await api("GET", "/overlay");
+      const xr = await api("GET", "/xray");
+      xrayOn = !!xr.enabled;
       render();
+      renderXray(xr.target);
       pill("Connected • " + state.config.style + " / " + state.config.reactive_preset, "ok");
+      connectEvents();
     } catch (e) { pill(e.message, "err"); }
   }
   init();

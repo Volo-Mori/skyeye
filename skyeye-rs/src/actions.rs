@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::confirm;
 use crate::journal::JournalEntry;
+use crate::ocr;
 use crate::overlay::normalize_policy_mode;
 use crate::policy::{
     action_target_signature, human_action_summary, is_high_impact_op, is_side_effect_op,
@@ -127,6 +128,7 @@ pub async fn run_actions(
     let mut executed = 0usize;
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
     let mut loop_guard_triggered = false;
+    let mut step_failed = false;
 
     for (idx, act) in actions.iter().enumerate() {
         if state.paused.load(Ordering::SeqCst) {
@@ -260,7 +262,7 @@ pub async fn run_actions(
         }
 
         let click_rings_on = state.overlay.get_config().click_rings;
-        let mut step_failed = false;
+        step_failed = false;
 
         let mut step_res = match op.as_str() {
             "launch" => {
@@ -453,6 +455,142 @@ pub async fn run_actions(
                     json!({ "index": idx, "op": op, "ok": false, "error": err })
                 }
             }
+            "wait_for_window" => {
+                let title_q = act
+                    .get("title")
+                    .or_else(|| act.get("window"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(act_win);
+                let timeout_ms = act
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5000)
+                    .clamp(50, 30_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let mut matched = None;
+                while Instant::now() <= deadline {
+                    if state.paused.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !title_q.is_empty() {
+                        if let Some(w) = win32::find_window_by_title(title_q) {
+                            matched = Some(w);
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if let Some(w) = matched {
+                    json!({ "index": idx, "op": op, "ok": true, "hwnd": w.hwnd, "pid": w.pid, "title": w.title })
+                } else {
+                    step_failed = true;
+                    json!({ "index": idx, "op": op, "ok": false, "error": "wait_timeout", "title": title_q })
+                }
+            }
+            "wait_for_ui" => {
+                let name_q = act
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ct_q = act
+                    .get("control_type")
+                    .or_else(|| act.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let win_q = act_win.to_string();
+                let timeout_ms = act
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5000)
+                    .clamp(50, 30_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let mut matched = None;
+                while Instant::now() <= deadline {
+                    if state.paused.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(el) = state
+                        .uia
+                        .find_element(act_hwnd, win_q.clone(), name_q.clone(), ct_q.clone())
+                        .await
+                    {
+                        matched = Some(el);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                if let Some(el) = matched {
+                    json!({
+                        "index": idx,
+                        "op": op,
+                        "ok": true,
+                        "name": el.name,
+                        "control_type": el.control_type,
+                        "window": el.window,
+                        "rect": el.rect,
+                        "x": el.x,
+                        "y": el.y,
+                    })
+                } else {
+                    step_failed = true;
+                    json!({ "index": idx, "op": op, "ok": false, "error": "wait_timeout", "name": name_q })
+                }
+            }
+            "wait_for_ocr" => {
+                let text_q = act
+                    .get("text")
+                    .or_else(|| act.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let win_q = act_win.to_string();
+                let timeout_ms = act
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5000)
+                    .clamp(50, 30_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let mut matched: Option<Value> = None;
+                while Instant::now() <= deadline {
+                    if state.paused.load(Ordering::SeqCst) || text_q.is_empty() {
+                        break;
+                    }
+                    let wq = win_q.clone();
+                    let tq = text_q.clone();
+                    if let Ok(res) = tokio::task::spawn_blocking(move || ocr::run_ocr(&wq, &tq)).await {
+                        if let Some(arr) = res.get("matches").and_then(|v| v.as_array()) {
+                            if let Some(first) = arr.first() {
+                                matched = Some(first.clone());
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                }
+                if let Some(m) = matched {
+                    let rx = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let ry = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let rw = m.get("w").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let rh = m.get("h").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let cx = m.get("cx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let cy = m.get("cy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let mt = m.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    json!({
+                        "index": idx,
+                        "op": op,
+                        "ok": true,
+                        "matched_text": mt,
+                        "rect": [rx, ry, rw, rh],
+                        "x": cx,
+                        "y": cy,
+                    })
+                } else {
+                    step_failed = true;
+                    json!({ "index": idx, "op": op, "ok": false, "error": "wait_timeout", "text": text_q })
+                }
+            }
             _ => {
                 step_failed = true;
                 json!({ "index": idx, "op": op, "ok": false, "error": format!("unsupported op: {op}") })
@@ -486,7 +624,18 @@ pub async fn run_actions(
     if !state.paused.load(Ordering::SeqCst) {
         state.overlay.set_mode("idle");
     }
-    let total_ms = (t_batch.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+        let total_ms = (t_batch.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+    state.emit_event(
+        "act",
+        json!({
+            "ok": !loop_guard_triggered && !step_failed,
+            "executed": executed,
+            "total_ms": total_ms,
+            "policy_mode": policy_mode,
+            "window": default_window,
+            "loop_guard_triggered": loop_guard_triggered,
+        }),
+    );
     if loop_guard_triggered {
         return json!({
             "ok": false,

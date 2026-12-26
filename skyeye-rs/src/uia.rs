@@ -5,7 +5,7 @@ use std::thread;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -32,6 +32,19 @@ pub struct UiItem {
     pub password: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ElementInfo {
+    pub name: String,
+    pub control_type: String,
+    pub automation_id: String,
+    pub window: String,
+    pub rect: [i32; 4],
+    pub x: i32,
+    pub y: i32,
+    pub password: bool,
+    pub own_window: bool,
+}
+
 enum UiaReq {
     Tree {
         max_items: usize,
@@ -48,6 +61,18 @@ enum UiaReq {
     ResolveRef {
         elem_ref: String,
         reply: oneshot::Sender<Option<(i32, i32, i32, i32)>>,
+    },
+    ElementAtPoint {
+        x: i32,
+        y: i32,
+        reply: oneshot::Sender<Option<ElementInfo>>,
+    },
+    FindElement {
+        hwnd: isize,
+        window: String,
+        name: String,
+        control_type: String,
+        reply: oneshot::Sender<Option<ElementInfo>>,
     },
 }
 
@@ -105,6 +130,38 @@ impl UiaHandle {
     pub async fn resolve_ref(&self, elem_ref: String) -> Option<(i32, i32, i32, i32)> {
         let (reply, recv) = oneshot::channel();
         if self.tx.send(UiaReq::ResolveRef { elem_ref, reply }).is_err() {
+            return None;
+        }
+        recv.await.ok().flatten()
+    }
+
+    pub fn element_at_point_blocking(&self, x: i32, y: i32) -> Option<ElementInfo> {
+        let (reply, recv) = oneshot::channel();
+        if self.tx.send(UiaReq::ElementAtPoint { x, y, reply }).is_err() {
+            return None;
+        }
+        recv.blocking_recv().ok().flatten()
+    }
+
+    pub async fn find_element(
+        &self,
+        hwnd: isize,
+        window: String,
+        name: String,
+        control_type: String,
+    ) -> Option<ElementInfo> {
+        let (reply, recv) = oneshot::channel();
+        if self
+            .tx
+            .send(UiaReq::FindElement {
+                hwnd,
+                window,
+                name,
+                control_type,
+                reply,
+            })
+            .is_err()
+        {
             return None;
         }
         recv.await.ok().flatten()
@@ -192,6 +249,10 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                             let _ = reply.send(msg);
                         }
                         UiaReq::ResolveRef { reply, .. } => {
+                            let _ = reply.send(None);
+                        }
+                        UiaReq::ElementAtPoint { reply, .. }
+                        | UiaReq::FindElement { reply, .. } => {
                             let _ = reply.send(None);
                         }
                     }
@@ -435,6 +496,155 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                             )
                         });
                     let _ = reply.send(rect);
+                }
+                UiaReq::ElementAtPoint { x, y, reply } => {
+                    let (_wh, win_title, _wr, wpid) = win32::window_at_point(x, y);
+                    let my_pid = std::process::id();
+                    if wpid == my_pid {
+                        let _ = reply.send(Some(ElementInfo {
+                            name: String::new(),
+                            control_type: String::new(),
+                            automation_id: String::new(),
+                            window: win_title,
+                            rect: [0, 0, 0, 0],
+                            x,
+                            y,
+                            password: false,
+                            own_window: true,
+                        }));
+                        continue;
+                    }
+                    let info = automation.ElementFromPoint(POINT { x, y }).ok().and_then(|el| {
+                        let elem_pid = el.CurrentProcessId().unwrap_or(0) as u32;
+                        if elem_pid == my_pid {
+                            return None;
+                        }
+                        let pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                        let ct_id = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                        let ct = control_type_name(ct_id).to_string();
+                        let raw_name = el.CurrentName().ok().map(|s| s.to_string()).unwrap_or_default();
+                        let raw_aid = el
+                            .CurrentAutomationId()
+                            .ok()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        let r = el.CurrentBoundingRectangle().ok()?;
+                        let rw = (r.right - r.left).max(8);
+                        let rh = (r.bottom - r.top).max(8);
+                        Some(ElementInfo {
+                            name: if pw {
+                                "[REDACTED]".to_string()
+                            } else {
+                                raw_name.trim().chars().take(80).collect()
+                            },
+                            control_type: ct,
+                            automation_id: if pw {
+                                "[REDACTED]".to_string()
+                            } else {
+                                raw_aid.trim().chars().take(80).collect()
+                            },
+                            window: win_title.chars().take(80).collect(),
+                            rect: [r.left, r.top, rw, rh],
+                            x: r.left + rw / 2,
+                            y: r.top + rh / 2,
+                            password: pw,
+                            own_window: false,
+                        })
+                    });
+                    let _ = reply.send(info);
+                }
+                UiaReq::FindElement {
+                    hwnd,
+                    window,
+                    name,
+                    control_type,
+                    reply,
+                } => {
+                    let mut target_hwnd = hwnd;
+                    if target_hwnd == 0 && !window.is_empty() {
+                        if let Some(w) = win32::find_window_by_title(&window) {
+                            target_hwnd = w.hwnd;
+                        }
+                    }
+                    if target_hwnd == 0 {
+                        target_hwnd = win32::top_visible_non_self_hwnd();
+                    }
+                    if target_hwnd == 0 {
+                        let _ = reply.send(None);
+                        continue;
+                    }
+                    let root_res = if let Some(ref cr) = cache_req {
+                        automation.ElementFromHandleBuildCache(HWND(target_hwnd as *mut _), cr)
+                    } else {
+                        automation.ElementFromHandle(HWND(target_hwnd as *mut _))
+                    };
+                    let Ok(root) = root_res else {
+                        let _ = reply.send(None);
+                        continue;
+                    };
+                    let win_title = root.CachedName().ok().map(|s| s.to_string()).unwrap_or_default();
+                    let name_q = name.trim().to_ascii_lowercase();
+                    let ct_q = control_type.trim().to_ascii_lowercase();
+                    let mut found: Option<ElementInfo> = None;
+                    if let (Some(cr), Ok(cond)) = (&cache_req, automation.CreateTrueCondition()) {
+                        let mut stack: Vec<(IUIAutomationElement, u8)> = vec![(root, 0)];
+                        let mut visited = 0usize;
+                        while let Some((el, depth)) = stack.pop() {
+                            if visited > 1500 {
+                                break;
+                            }
+                            visited += 1;
+                            if depth > 0 {
+                                let off = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                                if !off {
+                                    let ct_id = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+                                    let ct = control_type_name(ct_id);
+                                    let pw = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                                    let raw_name = el.CachedName().ok().map(|s| s.to_string()).unwrap_or_default();
+                                    let safe_name = if pw {
+                                        "[REDACTED]".to_string()
+                                    } else {
+                                        raw_name.trim().to_string()
+                                    };
+                                    let name_ok = name_q.is_empty()
+                                        || (!pw && safe_name.to_ascii_lowercase().contains(&name_q));
+                                    let ct_ok = ct_q.is_empty()
+                                        || ct.to_ascii_lowercase() == ct_q;
+                                    if name_ok && ct_ok && (!name_q.is_empty() || !ct_q.is_empty()) {
+                                        if let Ok(r) = el.CachedBoundingRectangle() {
+                                            let rw = r.right - r.left;
+                                            let rh = r.bottom - r.top;
+                                            if rw > 0 && rh > 0 {
+                                                found = Some(ElementInfo {
+                                                    name: safe_name.chars().take(80).collect(),
+                                                    control_type: ct.to_string(),
+                                                    automation_id: String::new(),
+                                                    window: win_title.chars().take(80).collect(),
+                                                    rect: [r.left, r.top, rw, rh],
+                                                    x: r.left + rw / 2,
+                                                    y: r.top + rh / 2,
+                                                    password: pw,
+                                                    own_window: false,
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if depth < 8 {
+                                if let Ok(children) = el.FindAllBuildCache(TreeScope_Children, &cond, cr) {
+                                    let count = children.Length().unwrap_or(0);
+                                    for i in (0..count).rev() {
+                                        if let Ok(child) = children.GetElement(i) {
+                                            stack.push((child, depth + 1));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = reply.send(found);
                 }
             }
         }

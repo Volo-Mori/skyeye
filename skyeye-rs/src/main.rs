@@ -6,29 +6,38 @@ mod confirm;
 mod esc;
 mod hud_card;
 mod journal;
+mod macro_rec;
 mod mcp;
 mod ocr;
 mod overlay;
 mod policy;
+mod radial;
 mod state;
 mod tray;
 mod uia;
+mod updater;
 mod win32;
+mod xray;
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_core::Stream;
 use rand::RngCore;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -36,13 +45,16 @@ use subtle::ConstantTimeEq;
 use crate::annotate::AnnotateHandle;
 use crate::hud_card::{HudCardHandle, HudRequest};
 use crate::journal::JournalHandle;
+use crate::macro_rec::{MacroHandle, MacroStep};
 use crate::overlay::{
     FPS_OPTIONS, OverlayHandle, OverlayPatch, POLICY_MODES, POSITIONS, REACTIVE_PRESETS, STYLES,
     THEMES,
 };
+use crate::radial::RadialHandle;
 use crate::state::AppState;
 use crate::tray::TrayHandle;
 use crate::uia::UiaHandle;
+use crate::xray::XrayHandle;
 
 const DEFAULT_PORT: u16 = 17777;
 const STUDIO_HTML: &str = include_str!("studio.html");
@@ -103,6 +115,9 @@ async fn security_guard(
     let is_studio_api = path == "/overlay"
         || path == "/overlay/preview"
         || path == "/hud"
+        || path == "/events"
+        || path == "/xray"
+        || path.starts_with("/macro/")
         || (path == "/journal" && req.method() == axum::http::Method::GET);
     let expected_origin = format!("http://127.0.0.1:{}", state.port);
 
@@ -471,8 +486,131 @@ async fn handle_post_hud(State(state): State<Arc<AppState>>, Json(body): Json<Va
         }
     };
     match state.hud_card.apply(req) {
-        Ok(card) => json_resp(StatusCode::OK, json!({ "ok": true, "card": card })),
+        Ok(card) => {
+            state.emit_event("hud", json!({ "card": card }));
+            json_resp(StatusCode::OK, json!({ "ok": true, "card": card }))
+        }
         Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
+    }
+}
+
+struct MpscSseStream(tokio::sync::mpsc::Receiver<Value>);
+
+impl Stream for MpscSseStream {
+    type Item = Result<Event, Infallible>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.0.poll_recv(cx) {
+            Poll::Ready(Some(val)) => {
+                let ev_name = val.get("type").and_then(|v| v.as_str()).unwrap_or("message");
+                Poll::Ready(Some(Ok(Event::default().event(ev_name).data(val.to_string()))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn handle_events(State(state): State<Arc<AppState>>) -> Sse<MpscSseStream> {
+    let mut rx = state.events.subscribe();
+    let (tx, mpsc_rx) = tokio::sync::mpsc::channel(64);
+    let init_snap = json!({
+        "type": "hello",
+        "version": env!("CARGO_PKG_VERSION"),
+        "paused": state.paused.load(Ordering::SeqCst),
+        "xray_enabled": state.xray_enabled.load(Ordering::SeqCst),
+        "macro_recording": state.macro_recording.load(Ordering::SeqCst),
+        "window": win32::active_window_title(),
+    });
+    let _ = tx.try_send(init_snap);
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(val) => {
+                    if tx.send(val).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Sse::new(MpscSseStream(mpsc_rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn handle_get_xray(State(state): State<Arc<AppState>>) -> Response {
+    let last = state.xray_last.lock().ok().and_then(|g| g.clone());
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "enabled": state.xray_enabled.load(Ordering::SeqCst),
+            "target": last,
+        }),
+    )
+}
+
+async fn handle_post_xray(
+    State(state): State<Arc<AppState>>,
+    Extension(xray): Extension<XrayHandle>,
+    Json(body): Json<Value>,
+) -> Response {
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| !state.xray_enabled.load(Ordering::SeqCst));
+    xray.set_enabled(enabled);
+    json_resp(StatusCode::OK, json!({ "ok": true, "enabled": enabled }))
+}
+
+async fn handle_macro_start(Extension(macro_rec): Extension<MacroHandle>) -> Response {
+    match macro_rec.start() {
+        Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true, "recording": true })),
+        Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn handle_macro_stop(
+    Extension(macro_rec): Extension<MacroHandle>,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let save = body.get("save").and_then(|v| v.as_bool()).unwrap_or(true);
+    match macro_rec.stop(name, save) {
+        Ok(res) => json_resp(StatusCode::OK, res),
+        Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn handle_macro_list(Extension(macro_rec): Extension<MacroHandle>) -> Response {
+    json_resp(StatusCode::OK, macro_rec.list())
+}
+
+async fn handle_macro_run(
+    Extension(macro_rec): Extension<MacroHandle>,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body.get("name").and_then(|v| v.as_str());
+    let steps: Option<Vec<MacroStep>> = body
+        .get("steps")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok());
+    let speed = body.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    let res = macro_rec.run(name, steps, speed).await;
+    json_resp(StatusCode::OK, res)
+}
+
+async fn handle_macro_delete(
+    Extension(macro_rec): Extension<MacroHandle>,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    match macro_rec.delete(name) {
+        Ok(res) => json_resp(StatusCode::OK, res),
+        Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
     }
 }
 
@@ -512,6 +650,10 @@ async fn handle_post_overlay(State(state): State<Arc<AppState>>, Json(body): Jso
     match state.overlay.update_config(patch) {
         Ok(cfg) => {
             state.sync_overlay_policy();
+            state
+                .launch_at_startup
+                .store(cfg.launch_at_startup, Ordering::SeqCst);
+            state.emit_event("overlay", serde_json::to_value(&cfg).unwrap_or(Value::Null));
             json_resp(StatusCode::OK, json!({ "ok": true, "config": cfg }))
         }
         Err(err) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": err })),
@@ -567,6 +709,7 @@ async fn handle_stop(State(state): State<Arc<AppState>>) -> Response {
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     let args: Vec<String> = std::env::args().collect();
     if let Some(sub) = args.get(1).map(|s| s.as_str()) {
         match sub {
@@ -581,6 +724,25 @@ fn main() {
                 let target = args.get(2).map(|s| s.as_str()).unwrap_or("");
                 let dry_run = args.iter().any(|a| a == "--dry-run");
                 std::process::exit(cli::run_connect(target, dry_run));
+            }
+            "run" => {
+                let target = args.get(2).map(|s| s.as_str()).unwrap_or("");
+                let mut speed = 1.0f32;
+                let mut j = 3;
+                while j < args.len() {
+                    if args[j] == "--speed" && j + 1 < args.len() {
+                        if let Ok(sp) = args[j + 1].parse::<f32>() {
+                            speed = sp;
+                        }
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                std::process::exit(mcp::run_macro_cli(target, speed));
+            }
+            "update" => {
+                let check_only = args.iter().any(|a| a == "--check");
+                std::process::exit(updater::run_update(check_only));
             }
             _ => {}
         }
@@ -646,6 +808,17 @@ async fn run_daemon(port: u16, no_overlay: bool) {
     state_inner.dragging_orb = overlay.dragging_flag();
     let state = Arc::new(state_inner);
 
+    let xray = XrayHandle::spawn(Arc::clone(&state));
+    let macro_rec = MacroHandle::new(Arc::clone(&state));
+    let radial = if no_overlay {
+        None
+    } else {
+        let r = RadialHandle::spawn(Arc::clone(&state), xray.clone(), macro_rec.clone());
+        let r_cb = r.clone();
+        overlay.set_right_click_cb(Arc::new(move |cx, cy| r_cb.open_at(cx, cy)));
+        Some(r)
+    };
+
     let tray = if no_overlay {
         TrayHandle::disabled()
     } else {
@@ -655,9 +828,52 @@ async fn run_daemon(port: u16, no_overlay: bool) {
     let esc_running = Arc::new(AtomicBool::new(true));
     esc::spawn_esc_listener(Arc::clone(&state), Arc::clone(&esc_running));
 
+    // Emit active window title updates on SSE whenever subscribers are connected
+    let st_win = Arc::clone(&state);
+    let win_run = Arc::clone(&esc_running);
+    let _ = std::thread::Builder::new()
+        .name("skyeye-winwatch".to_string())
+        .spawn(move || {
+            let mut last = String::new();
+            while win_run.load(Ordering::Relaxed) {
+                if st_win.events.receiver_count() > 0 {
+                    let cur = win32::active_window_title();
+                    if !cur.is_empty() && cur != last {
+                        last = cur.clone();
+                        st_win.emit_event("window", json!({ "title": cur }));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+
     let app = Router::new()
         .route("/status", get(handle_status))
         .route("/studio", get(handle_studio))
+        .route("/events", get(handle_events))
+        .route(
+            "/xray",
+            get(handle_get_xray)
+                .post(handle_post_xray)
+                .route_layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/macro/start",
+            post(handle_macro_start).route_layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/macro/stop",
+            post(handle_macro_stop).route_layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/macro/list", get(handle_macro_list))
+        .route(
+            "/macro/run",
+            post(handle_macro_run).route_layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/macro/delete",
+            post(handle_macro_delete).route_layer(DefaultBodyLimit::max(8 * 1024)),
+        )
         .route("/windows", get(handle_windows))
         .route("/ui", get(handle_ui))
         .route("/frame", get(handle_frame))
@@ -693,6 +909,8 @@ async fn run_daemon(port: u16, no_overlay: bool) {
         .route("/pause", post(handle_pause))
         .route("/resume", post(handle_resume))
         .route("/stop", post(handle_stop))
+        .layer(Extension(xray.clone()))
+        .layer(Extension(macro_rec.clone()))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             security_guard,
@@ -700,7 +918,8 @@ async fn run_daemon(port: u16, no_overlay: bool) {
         .with_state(Arc::clone(&state));
 
     println!(
-        "SkyEye Rust v2.4.0 listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
+        "SkyEye Rust v{} listening on http://{addr} (overlay={}, studio=/studio, auth=bearer, uia=CUIAutomation8)",
+        env!("CARGO_PKG_VERSION"),
         if no_overlay { "off" } else { "on" }
     );
 
@@ -716,6 +935,10 @@ async fn run_daemon(port: u16, no_overlay: bool) {
         .expect("axum server error");
 
     esc_running.store(false, Ordering::Relaxed);
+    if let Some(r) = radial {
+        r.stop();
+    }
+    xray.stop();
     tray.stop();
     hud_card.stop();
     annotate.stop();

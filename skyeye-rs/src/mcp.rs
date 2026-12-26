@@ -107,7 +107,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sky_act",
-            "description": "Execute batched desktop actions with policy_mode, takeover, click rings, and loop guard.",
+            "description": "Execute batched desktop actions (click, double_click, right_click, move, type, hotkey, click_id, launch, focus_window, close_window, wait_for_window, wait_for_ui, wait_for_ocr, wait_settle, sleep, say) with takeover, click rings, and loop guard.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -189,6 +189,31 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["mode"]
             }
+        },
+        {
+            "name": "sky_xray",
+            "description": "Toggle or inspect live X-Ray UIA inspector under cursor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "sky_macro",
+            "description": "Record, list, run, or delete SkyEye smart UIA+coordinate macros (action: start | stop | list | run | delete).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string" },
+                    "name": { "type": "string" },
+                    "save": { "type": "boolean" },
+                    "steps": { "type": "array" },
+                    "speed": { "type": "number" }
+                },
+                "required": ["action"]
+            }
         }
     ])
 }
@@ -258,7 +283,57 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             http_request("GET", &format!("/journal?limit={limit}"), None)
         }
         "sky_hud" => http_request("POST", "/hud", Some(args)),
+        "sky_xray" => {
+            if args.get("enabled").is_some() {
+                http_request("POST", "/xray", Some(args))
+            } else {
+                http_request("GET", "/xray", None)
+            }
+        }
+        "sky_macro" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "start" => http_request("POST", "/macro/start", Some(&json!({}))),
+                "stop" => http_request("POST", "/macro/stop", Some(args)),
+                "list" => http_request("GET", "/macro/list", None),
+                "run" => http_request("POST", "/macro/run", Some(args)),
+                "delete" => http_request("POST", "/macro/delete", Some(args)),
+                _ => Err(format!("unknown sky_macro action: {act}")),
+            }
+        }
         _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+pub fn run_macro_cli(target: &str, speed: f32) -> i32 {
+    if target.trim().is_empty() {
+        eprintln!("Usage: skyeye.exe run <macro.json|name> [--speed <0.5..=5.0>]");
+        return 1;
+    }
+    let payload = match crate::macro_rec::load_macro(target) {
+        Ok(mf) => json!({ "steps": mf.steps, "speed": speed }),
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if let Err(e) = ensure_daemon() {
+        eprintln!("{e}");
+        return 1;
+    }
+    match http_request("POST", "/macro/run", Some(&payload)) {
+        Ok(res) => {
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string()));
+            if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("Macro run failed: {e}");
+            1
+        }
     }
 }
 

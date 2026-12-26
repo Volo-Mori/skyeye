@@ -18,13 +18,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetCursorPos,
-    GetWindowLongPtrW, GetWindowLongW, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
+    GetCursorPos, GetWindowLongPtrW, GetWindowLongW, PM_REMOVE, PeekMessageW, RegisterClassW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
     UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, GWLP_USERDATA,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -307,6 +307,7 @@ pub struct OverlayConfig {
     pub bounciness: f32,
     pub friction: f32,
     pub gravity: f32,
+    pub launch_at_startup: bool,
     pub presets: BTreeMap<String, OverlayProfile>,
 }
 
@@ -447,6 +448,7 @@ pub struct OverlayPatch {
     pub friction: Option<f32>,
     pub gravity: Option<f32>,
     pub flick: Option<[f32; 2]>,
+    pub launch_at_startup: Option<bool>,
     pub save_preset: Option<String>,
     pub load_preset: Option<String>,
     pub delete_preset: Option<String>,
@@ -589,10 +591,13 @@ fn apply_state_color_slot(slot: &mut Option<String>, val: Option<Option<String>>
     Ok(())
 }
 
+pub type RightClickCb = Arc<dyn Fn(i32, i32) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct OverlayHandle {
     state: Arc<AtomicU8>,
     running: Arc<AtomicBool>,
+    recording_pulse: Arc<AtomicBool>,
     config: Arc<RwLock<OverlayConfig>>,
     cfg_gen: Arc<AtomicU64>,
     flash_epoch: Arc<AtomicU64>,
@@ -604,6 +609,7 @@ pub struct OverlayHandle {
     dragging_flag: Arc<AtomicBool>,
     bounds: Arc<Mutex<(i32, i32, i32, i32)>>,
     flick_impulse: Arc<Mutex<Option<(f32, f32)>>>,
+    right_click_cb: Arc<Mutex<Option<RightClickCb>>>,
     persist: bool,
 }
 
@@ -613,6 +619,7 @@ impl OverlayHandle {
         Self {
             state: Arc::new(AtomicU8::new(STATE_IDLE)),
             running: Arc::new(AtomicBool::new(false)),
+            recording_pulse: Arc::new(AtomicBool::new(false)),
             config: Arc::new(RwLock::new(cfg)),
             cfg_gen: Arc::new(AtomicU64::new(1)),
             flash_epoch: Arc::new(AtomicU64::new(0)),
@@ -624,6 +631,7 @@ impl OverlayHandle {
             dragging_flag: Arc::new(AtomicBool::new(false)),
             bounds: Arc::new(Mutex::new((1600, 860, BASE_W, BASE_H))),
             flick_impulse: Arc::new(Mutex::new(None)),
+            right_click_cb: Arc::new(Mutex::new(None)),
             persist: true,
         }
     }
@@ -632,6 +640,7 @@ impl OverlayHandle {
         let cfg = load_or_create_config();
         let state = Arc::new(AtomicU8::new(STATE_IDLE));
         let running = Arc::new(AtomicBool::new(true));
+        let recording_pulse = Arc::new(AtomicBool::new(false));
         let config = Arc::new(RwLock::new(cfg));
         let cfg_gen = Arc::new(AtomicU64::new(1));
         let flash_epoch = Arc::new(AtomicU64::new(0));
@@ -643,10 +652,12 @@ impl OverlayHandle {
         let dragging_flag = Arc::new(AtomicBool::new(false));
         let bounds = Arc::new(Mutex::new((1600, 860, BASE_W, BASE_H)));
         let flick_impulse = Arc::new(Mutex::new(None));
+        let right_click_cb = Arc::new(Mutex::new(None));
 
         let ctx = OverlayThreadCtx {
             mode: Arc::clone(&state),
             running: Arc::clone(&running),
+            recording_pulse: Arc::clone(&recording_pulse),
             config: Arc::clone(&config),
             cfg_gen: Arc::clone(&cfg_gen),
             flash_epoch: Arc::clone(&flash_epoch),
@@ -658,6 +669,7 @@ impl OverlayHandle {
             dragging_flag: Arc::clone(&dragging_flag),
             bounds: Arc::clone(&bounds),
             flick_impulse: Arc::clone(&flick_impulse),
+            right_click_cb: Arc::clone(&right_click_cb),
             persist: true,
         };
         let _ = thread::Builder::new()
@@ -667,6 +679,7 @@ impl OverlayHandle {
         Self {
             state,
             running,
+            recording_pulse,
             config,
             cfg_gen,
             flash_epoch,
@@ -678,8 +691,19 @@ impl OverlayHandle {
             dragging_flag,
             bounds,
             flick_impulse,
+            right_click_cb,
             persist: true,
         }
+    }
+
+    pub fn set_right_click_cb(&self, cb: RightClickCb) {
+        if let Ok(mut g) = self.right_click_cb.lock() {
+            *g = Some(cb);
+        }
+    }
+
+    pub fn set_recording_pulse(&self, on: bool) {
+        self.recording_pulse.store(on, Ordering::Relaxed);
     }
 
     pub fn dragging_flag(&self) -> Arc<AtomicBool> {
@@ -737,10 +761,13 @@ impl OverlayHandle {
     }
 
     pub fn get_config(&self) -> OverlayConfig {
-        self.config
+        let mut cfg = self
+            .config
             .read()
             .map(|c| c.clone())
-            .unwrap_or_else(|_| OverlayConfig::from_defaults())
+            .unwrap_or_else(|_| OverlayConfig::from_defaults());
+        cfg.launch_at_startup = win32::is_launch_at_startup();
+        cfg
     }
 
     pub fn update_config(&self, patch: OverlayPatch) -> Result<OverlayConfig, String> {
@@ -963,6 +990,14 @@ impl OverlayHandle {
                 }
             }
         }
+        if let Some(startup) = patch.launch_at_startup {
+            if self.persist {
+                win32::set_launch_at_startup(startup)?;
+            }
+            next.launch_at_startup = startup;
+        } else {
+            next.launch_at_startup = win32::is_launch_at_startup();
+        }
 
         if let Some(del_name) = patch.delete_preset {
             next.presets.remove(del_name.trim());
@@ -996,6 +1031,7 @@ impl OverlayHandle {
 struct OverlayThreadCtx {
     mode: Arc<AtomicU8>,
     running: Arc<AtomicBool>,
+    recording_pulse: Arc<AtomicBool>,
     config: Arc<RwLock<OverlayConfig>>,
     cfg_gen: Arc<AtomicU64>,
     flash_epoch: Arc<AtomicU64>,
@@ -1007,6 +1043,7 @@ struct OverlayThreadCtx {
     dragging_flag: Arc<AtomicBool>,
     bounds: Arc<Mutex<(i32, i32, i32, i32)>>,
     flick_impulse: Arc<Mutex<Option<(f32, f32)>>>,
+    right_click_cb: Arc<Mutex<Option<RightClickCb>>>,
     persist: bool,
 }
 
@@ -1022,6 +1059,7 @@ struct OverlayWndState {
     physics: bool,
     pending_save_pos: Option<(i32, i32)>,
     dragging_flag: Arc<AtomicBool>,
+    right_click_cb: Arc<Mutex<Option<RightClickCb>>>,
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1110,6 +1148,14 @@ unsafe extern "system" fn wnd_proc(
                         Some((st.pos_f.0.round() as i32, st.pos_f.1.round() as i32));
                 }
                 st.vel_samples.clear();
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                if let Some(cb) = st.right_click_cb.lock().ok().and_then(|g| g.clone()) {
+                    let cx = st.pos_f.0.round() as i32 + st.cur_w / 2;
+                    let cy = st.pos_f.1.round() as i32 + st.cur_h / 2;
+                    cb(cx, cy);
+                }
                 return LRESULT(0);
             }
             _ => {}
@@ -2426,6 +2472,7 @@ fn overlay_thread(ctx: OverlayThreadCtx) {
             physics: cur_cfg.physics,
             pending_save_pos: None,
             dragging_flag: Arc::clone(&ctx.dragging_flag),
+            right_click_cb: Arc::clone(&ctx.right_click_cb),
         });
         let wnd_ptr = Box::into_raw(wnd_state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, wnd_ptr as isize);
@@ -2655,7 +2702,28 @@ fn overlay_thread(ctx: OverlayThreadCtx) {
             if visible {
                 let byte_len = (cur_w * cur_h * 4) as usize;
                 let pixels = std::slice::from_raw_parts_mut(bits_ptr, byte_len);
-                render_overlay_frame(pixels, cur_w, cur_h, &cur_cfg, eff_mode, t, flash_age);
+                let rec_on = ctx.recording_pulse.load(Ordering::Relaxed);
+                let render_cfg = if rec_on && eff_mode == STATE_IDLE {
+                    let mut rc = cur_cfg.clone();
+                    let pulse = 0.5 + 0.5 * (t * 4.5).sin();
+                    let r = 240;
+                    let g = (28.0 + pulse * 45.0) as u8;
+                    let b = (48.0 + pulse * 35.0) as u8;
+                    rc.state_colors.idle = Some(format!("#{r:02X}{g:02X}{b:02X}"));
+                    rc.speed = (rc.speed * 1.45).clamp(0.2, 3.0);
+                    Some(rc)
+                } else {
+                    None
+                };
+                render_overlay_frame(
+                    pixels,
+                    cur_w,
+                    cur_h,
+                    render_cfg.as_ref().unwrap_or(&cur_cfg),
+                    eff_mode,
+                    t,
+                    flash_age,
+                );
 
                 let dst_pos = POINT { x: pos_x, y: pos_y };
                 let src_pos = POINT { x: 0, y: 0 };
@@ -2718,6 +2786,7 @@ mod tests {
         OverlayHandle {
             state: Arc::new(AtomicU8::new(STATE_IDLE)),
             running: Arc::new(AtomicBool::new(false)),
+            recording_pulse: Arc::new(AtomicBool::new(false)),
             config: Arc::new(RwLock::new(cfg)),
             cfg_gen: Arc::new(AtomicU64::new(1)),
             flash_epoch: Arc::new(AtomicU64::new(0)),
@@ -2729,6 +2798,7 @@ mod tests {
             dragging_flag: Arc::new(AtomicBool::new(false)),
             bounds: Arc::new(Mutex::new((0, 0, BASE_W, BASE_H))),
             flick_impulse: Arc::new(Mutex::new(None)),
+            right_click_cb: Arc::new(Mutex::new(None)),
             persist: false,
         }
     }

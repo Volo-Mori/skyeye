@@ -40,6 +40,8 @@ const CMD_OPACITY_BASE: u32 = 1400;
 const CMD_TOGGLE_HIGH_IMPACT: u32 = 1500;
 const CMD_TOGGLE_PAUSE: u32 = 1501;
 const CMD_QUIT: u32 = 1502;
+const CMD_TOGGLE_XRAY: u32 = 1503;
+const CMD_TOGGLE_STARTUP: u32 = 1504;
 
 const SCALE_PRESETS: [f32; 5] = [0.6, 0.8, 1.0, 1.2, 1.5];
 const OPACITY_PRESETS: [f32; 4] = [0.4, 0.6, 0.8, 1.0];
@@ -357,6 +359,18 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &Arc<AppState>) {
     let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
     append_checked_item(
         root,
+        CMD_TOGGLE_XRAY,
+        "Live X-Ray Inspector",
+        state.xray_enabled.load(Ordering::Relaxed),
+    );
+    append_checked_item(
+        root,
+        CMD_TOGGLE_STARTUP,
+        "Launch at Startup",
+        cfg.launch_at_startup,
+    );
+    append_checked_item(
+        root,
         CMD_TOGGLE_HIGH_IMPACT,
         "Confirm High-Impact",
         cfg.confirm_high_impact,
@@ -454,6 +468,22 @@ fn handle_menu_command(cmd: u32, state: &Arc<AppState>) {
             opacity: Some(op),
             ..Default::default()
         });
+    } else if cmd == CMD_TOGGLE_XRAY {
+        let next = !state.xray_enabled.load(Ordering::SeqCst);
+        state.xray_enabled.store(next, Ordering::SeqCst);
+        if !next {
+            state.annotate.set_xray(None);
+        }
+        state.emit_event("xray_state", serde_json::json!({ "enabled": next }));
+    } else if cmd == CMD_TOGGLE_STARTUP {
+        let cur = state.overlay.get_config().launch_at_startup;
+        if let Ok(cfg) = state.overlay.update_config(OverlayPatch {
+            launch_at_startup: Some(!cur),
+            ..Default::default()
+        }) {
+            state.launch_at_startup.store(cfg.launch_at_startup, Ordering::SeqCst);
+            state.emit_event("overlay", serde_json::to_value(cfg).unwrap_or_default());
+        }
     } else if cmd == CMD_TOGGLE_PAUSE {
         if state.paused.load(Ordering::SeqCst) {
             state.resume();

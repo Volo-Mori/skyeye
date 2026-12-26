@@ -1,23 +1,23 @@
-# SkyEye v2.4.0
+# SkyEye v3.0.0
 
-Fast, local, zero-API-key Windows desktop control daemon + MCP server + native CLI (**single native Rust `.exe`**) and optional `skyeye-sense` audio/replay MCP server (`sense/`).
+Fast, local, zero-API-key Windows desktop control daemon + MCP server + native CLI (**single native Rust `.exe`**, 3.30 MB) and optional `skyeye-sense` audio/replay MCP server (`sense/`).
 
-- **Zero Tkinter / zero C# / zero Python runtime required** for core desktop control, Cockpit Studio, or stdio MCP.
+- **Zero Tkinter / zero C# / zero Python runtime required** for core desktop control, Cockpit Studio, X-Ray UIA inspector, Radial Orb Menu, Smart Macros, or stdio MCP.
 - **Hardened localhost API** on `127.0.0.1:17777` (Bearer auth, loopback `Host` allowlist, strict `Origin`/`Sec-Fetch-Site` CSRF blocking).
-- **Native Win32 + WinRT stack:** `CUIAutomation8` tree walks with `IsPassword` redaction, batched `SendInput` + lossless Win11 Notepad `EM_REPLACESEL`, **zero-prompt `auto` execution by default** (`never_ask_approval: true`), free-floating draggable orb with **60 FPS 2D bounce physics** (click-through automatically restored during `/act`), native floating **typewriter text & vector diagram HUD cards** (`POST /hud`, `sky_hud`), instant physical user takeover, `/annotate` + auto click rings, loop guard, local JSONL audit journal, redesigned dark **Cockpit Studio** (`/studio`), and native `doctor` / `mcp` / `connect` subcommands.
+- **Native Win32 + WinRT stack:** Live X-Ray `ElementFromPoint` inspector (`POST /xray`, `Ctrl+Shift+C` / middle-click `/act` JSON copy), right-click **6-wedge Radial Pie Menu**, UIA-resilient **Macro Recorder & Replay** (`/macro/*`, `skyeye.exe run`, `sky_macro`), event-driven waits (`wait_for_window`, `wait_for_ui`, `wait_for_ocr`), real-time **SSE telemetry** (`GET /events`), pure-Rust SHA-256 **self-updater** (`skyeye.exe update [--check]`), `HKCU\...\Run` **Launch at Startup**, `zero-prompt auto` defaults (`never_ask_approval: true`), free-floating **60 FPS 2D physics orb**, floating **text & vector diagram HUD cards** (`POST /hud`, `sky_hud`), and **Cockpit Studio** (`/studio`).
 
 ## Benchmarks: v1.0.0 (Python + C#) vs v2.0.0 (Native Rust)
 
 | Metric | v1.0.0 (Python + FastUIA) | v2.0.0 (`skyeye.exe`) | Improvement |
 |---|---:|---:|---:|
-| Core test suite (20 tests) | `3.03 s` (16 tests) | **`1.09 s`** | native Rust (20/20 pass) |
+| Core test suite (21 tests) | `3.03 s` (16 tests) | **`3.14 s`** (21/21 pass) | v3.0.0 full suite |
 | `/status` (keep-alive) | `0.34 ms` | **`0.25 ms`** | 1.4× faster |
 | `/act` no-op (keep-alive) | `0.31 ms` | **`0.18 ms`** | **1.7× faster** |
 | `/windows` | `1.19 ms` | **`0.38 ms`** | **3.1× faster** |
 | `/ui` warm (avg) | `30.1 ms` | **`24.7 ms`** | 1.2× faster |
 | `/frame` (`BitBlt` + JPEG 1280w) | — | **`43.0 ms`** | native Rust |
 | `/ocr` (WinRT OCR) | `~93 ms` (Python) | **`118.4 ms`** | native Rust (in-daemon) |
-| Core binary size | Python + `.NET` + `FastUIA.exe` | **`2.70 MB`** (v2.4.0 w/ Cockpit Studio + HUD Cards + 2D Physics) | single `.exe` |
+| Core binary size | Python + `.NET` + `FastUIA.exe` | **`3.30 MB`** (`3,458,048` B, v3.0.0 full stack) | single `.exe` |
 
 *Pure-RAM 30 FPS replay (`sense/`): `~151 ms` encode via `ddagrab` + `h264_nvenc` + WASAPI loopback audio.*
 
@@ -40,13 +40,15 @@ cargo build --release
 .\target\release\skyeye.exe
 ```
 
-### Native CLI & MCP Subcommands (v2.4.0)
+### Native CLI & MCP Subcommands (v3.0.0)
 ```powershell
-.\skyeye.exe                          # start daemon with draggable physics orb, HUD cards & tray
+.\skyeye.exe                          # start daemon with draggable physics orb, radial menu, HUD cards & tray
 .\skyeye.exe --no-overlay             # start daemon headless
 .\skyeye.exe doctor --json            # run DPI, UIA8 COM, WinRT OCR, BitBlt & port checks
-.\skyeye.exe mcp                      # native Rust stdio JSON-RPC 2.0 MCP server (10 tools incl. sky_hud)
+.\skyeye.exe mcp                      # native Rust stdio JSON-RPC 2.0 MCP server (12 tools incl. sky_xray, sky_macro, sky_hud)
 .\skyeye.exe connect antigravity      # merge skyeye MCP into Antigravity (or claude-code / cursor / codex; add --dry-run to preview)
+.\skyeye.exe run my_macro.json        # execute a saved or exported macro JSON (--speed 0.5..=5.0)
+.\skyeye.exe update --check           # check GitHub Releases for newer version (omit --check to SHA-256 verify & self-update)
 ```
 
 ### Legacy CLI (`sky.py`) & Python Fallback (v1.0.0)
@@ -138,10 +140,14 @@ SkyEye's frosted-backdrop orb (`WDA_EXCLUDEFROMCAPTURE`, invisible to screenshot
 - **Animation & FX:** `fps` (`15 | 30 | 60`), `speed` (`0.2..=3.0`), `acting_speed_boost` (`1.0..=5.0`, default `2.5`), `glow` (`0.0..=2.0`), `backdrop` (`true` default dark frosted disc), `click_rings` (`true`), `breathing`, `show_ticks`, `show_bar`, `rgb_cycle`, `action_flash`, and `idle_dim` (`0.1..=1.0`, default `0.90`).
 - **Position & Sizing:** `position` (`top-right`, `top-left`, `top-center`, `bottom-right`, `bottom-left`, `bottom-center`), `margin_x` / `margin_y` (`0..=200` px), `scale` (`0.6`–`1.5`), `opacity` (`0.2`–`1.0`), plus named `presets` (`save_preset`, `load_preset`, `delete_preset`, `reset`).
 
-### Embedded Live Cockpit Studio (`GET /studio`) & Tray Menu
-- **Right-click the SkyEye system tray icon** and click **Open HUD Studio...** (opens `http://127.0.0.1:17777/studio#<bearer_token>` in your default browser), or switch **Style**, **Reactive Mode**, **Theme**, **Position**, **Scale**, **Opacity**, **Pause/Resume**, or **Quit** directly from the tray.
-- Includes a **Live Interactive Canvas Preview**, **2D Physics** controls + **Launch Random Flick**, **Zero Prompts** toggle, **Test Text / Test Diagram / Clear Card** buttons, **HUD Output & Diagrams** SVG feed, and **Activity Log** JSONL viewer.
-- **Security:** `/act`, `/ui`, `/frame`, `/ocr`, `/launch`, `/stop`, and `/status` continue to block **any** `Origin` or `Sec-Fetch-Site` header (`403`). Exact `Origin: http://127.0.0.1:<port>` (`Sec-Fetch-Site: same-origin`) is permitted **only** on `/overlay`, `/overlay/preview`, `/hud`, and `/journal`, and always requires a valid constant-time Bearer token (`401`).
+### Embedded Live Cockpit Studio (`GET /studio`), X-Ray, Radial Menu, Macros & SSE (v3.0.0)
+- **Live X-Ray UIA Inspector (`POST /xray`, `GET /xray`, MCP `sky_xray`):** Tracks the cursor at ~18 Hz calling `CUIAutomation8::ElementFromPoint`, drawing a click-through `WDA_EXCLUDEFROMCAPTURE` neon box + floating tooltip (`Name`, `ControlType`, `AutomationId`, `Window`, `(x, y)`, with `IsPassword` redacted to `"[REDACTED]"`). Pressing `Ctrl+Shift+C` or middle-clicking copies a ready-to-run `/act` JSON click step and flashes a green ring.
+- **6-Wedge Radial Orb Pie Menu (`radial.rs`):** Right-click directly on the floating orb to open an animated 6-wedge menu (**Studio**, **X-Ray**, **Record**, **Quick OCR**, **Gravity**, **Pause / Resume**).
+- **Smart Macro Recorder (`POST /macro/start`, `POST /macro/stop`, `GET /macro/list`, `POST /macro/run`, `skyeye.exe run`, MCP `sky_macro`):** Records physical clicks/hotkeys/type bursts, resolves UIA element targets on click, replays with UIA -> relative window -> raw coord fallback at `0.5x–5.0x` speed, and manages saved macros in `%LOCALAPPDATA%\SkyEye\macros\` and Cockpit Studio's **Macros** tab.
+- **Event-Driven Wait Ops (`/act`):** `wait_for_window`, `wait_for_ui`, and `wait_for_ocr` eliminate blind sleeps.
+- **Real-Time SSE Telemetry (`GET /events`):** Bearer-authenticated SSE stream driving instant updates in Cockpit Studio (active window title, `/act` latency, X-Ray target, macro steps, HUD cards, and overlay config).
+- **Self-Updater & Startup (`skyeye.exe update [--check]`, `launch_at_startup`):** Verifies SHA-256 checksums via WinHTTP + pure Rust SHA-256 before Windows rename-on-replace; toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SkyEye`.
+- **Security:** `/act`, `/ui`, `/frame`, `/ocr`, `/launch`, `/stop`, and `/status` block **any** `Origin` or `Sec-Fetch-Site` header (`403`). Exact `Origin: http://127.0.0.1:<port>` (`Sec-Fetch-Site: same-origin`) is permitted **only** on `/overlay`, `/overlay/preview`, `/hud`, `/xray`, `/events`, `/macro/*`, and `/journal`, and always requires constant-time Bearer auth (`401`).
 
 ### `/overlay` HTTP Endpoints (Bearer Auth Required)
 - **`GET /overlay`** — Returns `config` plus supported `styles`, `themes`, `reactive_presets`, `positions`, `fps_options`, and parameter ranges.
@@ -150,8 +156,12 @@ SkyEye's frosted-backdrop orb (`WDA_EXCLUDEFROMCAPTURE`, invisible to screenshot
 
 ## Architecture
 ### Native Rust Core (`skyeye-rs/`)
-- `src/main.rs` — Hardened `axum` HTTP/1.1 server (`127.0.0.1:17777`) + CLI dispatch (`doctor`, `mcp`, `connect`), `/status`, `/studio`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/annotate`, `/hud`, `/journal`, `/say`, `/overlay`, `/overlay/preview`, `/pause`, `/resume`, `/stop`.
-- `src/studio.html` — Embedded zero-dep dark **Cockpit Studio** with Live Canvas Preview, 2D Physics controls, **HUD Output & Diagrams** SVG feed, and **Activity Log** tab served at `/studio`.
+- `src/main.rs` — Hardened `axum` HTTP/1.1 server (`127.0.0.1:17777`) + CLI dispatch (`doctor`, `mcp`, `connect`, `run`, `update`), `/status`, `/studio`, `/events`, `/xray`, `/macro/*`, `/windows`, `/ui`, `/frame`, `/ocr`, `/launch`, `/wait_change`, `/act`, `/annotate`, `/hud`, `/journal`, `/say`, `/overlay`, `/overlay/preview`, `/pause`, `/resume`, `/stop`.
+- `src/studio.html` — Embedded zero-dep dark **Cockpit Studio** with SSE telemetry, Live Canvas Preview, X-Ray Inspector, **Macros** editor tab, **HUD Output & Diagrams** SVG feed, and **Activity Log** tab served at `/studio`.
+- `src/xray.rs` — Live ~18 Hz cursor `ElementFromPoint` inspector + `Ctrl+Shift+C`/middle-click `/act` clipboard copier.
+- `src/radial.rs` — Native 6-wedge animated radial pie menu (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`) triggered on orb right-click.
+- `src/macro_rec.rs` — Low-level hook smart macro recorder + UIA-resilient replay engine (`%LOCALAPPDATA%\SkyEye\macros\`).
+- `src/updater.rs` — WinHTTP + pure-Rust FIPS 180-4 SHA-256 GitHub Releases self-updater (`skyeye.exe update [--check]`).
 - `src/overlay.rs` — Frosted-backdrop draggable 2D physics orb (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`, click-through during `/act`) with 8 styles, 6 themes, 5 reactive presets, per-state `#RRGGBB` overrides, bounce shockwaves, and atomic `ui.json` persistence.
 - `src/hud_card.rs` — Orb-anchored native floating HUD card rendering live typewriter text and animated vector diagrams (`POST /hud`, `GET /hud`, `sky_hud`).
 - `src/annotate.rs` — Click-through `WDA_EXCLUDEFROMCAPTURE` annotation boxes (`/annotate`) and 450 ms expanding click rings.

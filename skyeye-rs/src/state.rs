@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
 use crate::annotate::AnnotateHandle;
 use crate::hud_card::HudCardHandle;
@@ -22,6 +22,11 @@ pub struct AppState {
     pub policy_mode: Mutex<String>,
     pub confirm_high_impact: AtomicBool,
     pub never_ask_approval: AtomicBool,
+    pub xray_enabled: AtomicBool,
+    pub xray_last: Mutex<Option<serde_json::Value>>,
+    pub macro_recording: AtomicBool,
+    pub radial_open: AtomicBool,
+    pub launch_at_startup: AtomicBool,
     pub frame_seq: AtomicU64,
     pub screen_w: i32,
     pub screen_h: i32,
@@ -35,6 +40,7 @@ pub struct AppState {
     pub hud_card: HudCardHandle,
     pub journal: JournalHandle,
     pub loop_guard: Mutex<LoopGuard>,
+    pub events: broadcast::Sender<serde_json::Value>,
     pub uia_engine: String,
     pub shutdown: Notify,
 }
@@ -51,6 +57,8 @@ impl AppState {
         let (screen_w, screen_h) = screen;
         let (overlay, annotate, hud_card) = ui_handles;
         let cfg = overlay.get_config();
+        let (events, _) = broadcast::channel(128);
+        let startup = crate::win32::is_launch_at_startup();
         Self {
             port,
             auth_token,
@@ -62,6 +70,11 @@ impl AppState {
             policy_mode: Mutex::new(cfg.policy_mode.clone()),
             confirm_high_impact: AtomicBool::new(cfg.confirm_high_impact),
             never_ask_approval: AtomicBool::new(cfg.never_ask_approval),
+            xray_enabled: AtomicBool::new(false),
+            xray_last: Mutex::new(None),
+            macro_recording: AtomicBool::new(false),
+            radial_open: AtomicBool::new(false),
+            launch_at_startup: AtomicBool::new(startup),
             frame_seq: AtomicU64::new(0),
             screen_w,
             screen_h,
@@ -75,8 +88,27 @@ impl AppState {
             hud_card,
             journal,
             loop_guard: Mutex::new(LoopGuard::new()),
-            uia_engine: "rust-uia8-v2".to_string(),
+            events,
+            uia_engine: "rust-uia8-v3".to_string(),
             shutdown: Notify::new(),
+        }
+    }
+
+    pub fn emit_event(&self, kind: &str, mut data: serde_json::Value) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("type".to_string(), serde_json::json!(kind));
+            obj.insert("ts_ms".to_string(), serde_json::json!(ts_ms));
+            let _ = self.events.send(data);
+        } else {
+            let _ = self.events.send(serde_json::json!({
+                "type": kind,
+                "ts_ms": ts_ms,
+                "data": data,
+            }));
         }
     }
 
@@ -103,9 +135,10 @@ impl AppState {
     pub fn set_paused(&self, reason: String) {
         self.paused.store(true, Ordering::SeqCst);
         if let Ok(mut r) = self.pause_reason.lock() {
-            *r = reason;
+            *r = reason.clone();
         }
         self.overlay.set_mode("paused");
+        self.emit_event("state", serde_json::json!({ "paused": true, "reason": reason }));
     }
 
     pub fn resume(&self) {
@@ -114,6 +147,7 @@ impl AppState {
             r.clear();
         }
         self.overlay.set_mode("idle");
+        self.emit_event("state", serde_json::json!({ "paused": false, "reason": "" }));
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -139,6 +173,7 @@ impl AppState {
         let paused_by_user = paused && pause_reason == "paused_by_user";
         serde_json::json!({
             "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
             "paused": paused,
             "paused_by_user": paused_by_user,
             "pause_reason": pause_reason,
@@ -147,6 +182,9 @@ impl AppState {
             "policy_mode": self.get_policy_mode(),
             "confirm_high_impact": self.confirm_high_impact.load(Ordering::SeqCst),
             "never_ask_approval": self.never_ask_approval.load(Ordering::SeqCst),
+            "xray_enabled": self.xray_enabled.load(Ordering::SeqCst),
+            "macro_recording": self.macro_recording.load(Ordering::SeqCst),
+            "launch_at_startup": self.launch_at_startup.load(Ordering::SeqCst),
             "fps": 0.0,
             "capture_mode": "on_demand",
             "frame_seq": self.frame_seq.load(Ordering::SeqCst),

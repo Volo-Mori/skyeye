@@ -1,8 +1,8 @@
 [package]
 name = "skyeye"
-version = "2.4.0"
+version = "3.0.0"
 edition = "2021"
-description = "Native Rust SkyEye desktop control daemon (draggable physics orb + floating HUD cards + Studio + CUIAutomation8 + MCP/CLI)"
+description = "Native Rust SkyEye v3.0.0 desktop control daemon (X-Ray UIA inspector + radial orb menu + macro recorder + SSE + wait ops + updater)"
 license = "MIT"
 
 [[bin]]
@@ -17,6 +17,7 @@ serde_json = "1"
 rand = "0.8"
 subtle = "2"
 jpeg-encoder = "0.6"
+futures-core = "0.3"
 
 [dependencies.windows]
 version = "0.58"
@@ -28,9 +29,13 @@ features = [
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
