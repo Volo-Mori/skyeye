@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
 
+use crate::overlay::OverlayHandle;
 use crate::uia::UiaHandle;
 
 pub struct AppState {
@@ -17,13 +18,21 @@ pub struct AppState {
     pub last_diff_pct: Mutex<f64>,
     pub last_diff_bbox: Mutex<Option<[i32; 4]>>,
     pub last_change_ts: Mutex<Option<f64>>,
+    pub last_thumb: Mutex<Option<Vec<u8>>>,
     pub uia: UiaHandle,
+    pub overlay: OverlayHandle,
     pub uia_engine: String,
     pub shutdown: Notify,
 }
 
 impl AppState {
-    pub fn new(auth_token: String, screen_w: i32, screen_h: i32, uia: UiaHandle) -> Self {
+    pub fn new(
+        auth_token: String,
+        screen_w: i32,
+        screen_h: i32,
+        uia: UiaHandle,
+        overlay: OverlayHandle,
+    ) -> Self {
         Self {
             auth_token,
             paused: AtomicBool::new(false),
@@ -35,7 +44,9 @@ impl AppState {
             last_diff_pct: Mutex::new(0.0),
             last_diff_bbox: Mutex::new(None),
             last_change_ts: Mutex::new(None),
+            last_thumb: Mutex::new(None),
             uia,
+            overlay,
             uia_engine: "rust-uia8-v2".to_string(),
             shutdown: Notify::new(),
         }
@@ -46,6 +57,7 @@ impl AppState {
         if let Ok(mut r) = self.pause_reason.lock() {
             *r = reason;
         }
+        self.overlay.set_mode("paused");
     }
 
     pub fn resume(&self) {
@@ -53,6 +65,7 @@ impl AppState {
         if let Ok(mut r) = self.pause_reason.lock() {
             r.clear();
         }
+        self.overlay.set_mode("idle");
     }
 
     pub fn status_json(&self) -> serde_json::Value {

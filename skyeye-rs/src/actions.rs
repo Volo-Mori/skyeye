@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -5,6 +6,41 @@ use serde_json::{Value, json};
 
 use crate::state::AppState;
 use crate::win32;
+
+pub fn resolve_app_alias(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "chrome" => r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+        "brave" => {
+            if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+                format!(
+                    "{}\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+                    la.to_string_lossy()
+                )
+            } else {
+                name.to_string()
+            }
+        }
+        "notepad" => "notepad.exe".to_string(),
+        "calc" | "calculator" => "calc.exe".to_string(),
+        "explorer" => "explorer.exe".to_string(),
+        "cmd" => "cmd.exe".to_string(),
+        "powershell" | "ps" => "powershell.exe".to_string(),
+        "wt" | "terminal" => "wt.exe".to_string(),
+        _ => name.to_string(),
+    }
+}
+
+pub fn launch_app(app: &str, args: &[String]) -> Value {
+    if app.trim().is_empty() {
+        return json!({ "ok": false, "error": "empty app path" });
+    }
+    let resolved = resolve_app_alias(app);
+    match Command::new(&resolved).args(args).spawn() {
+        Ok(child) => json!({ "ok": true, "pid": child.id(), "app": resolved }),
+        Err(e) => json!({ "ok": false, "error": format!("launch failed: {e}"), "app": resolved }),
+    }
+}
 
 pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &str, default_hwnd: isize) -> Value {
     if state.paused.load(Ordering::SeqCst) {
@@ -22,6 +58,7 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
     }
 
     state.acting.store(true, Ordering::SeqCst);
+    state.overlay.set_mode("acting");
     let t_batch = Instant::now();
     let mut executed = 0usize;
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
@@ -54,6 +91,28 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
             .unwrap_or(default_hwnd);
 
         let mut step_res = match op.as_str() {
+            "launch" => {
+                let app = act
+                    .get("path")
+                    .or_else(|| act.get("app"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let args: Vec<String> = act
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut r = launch_app(app, &args);
+                if let Some(obj) = r.as_object_mut() {
+                    obj.insert("index".to_string(), json!(idx));
+                    obj.insert("op".to_string(), json!(op));
+                }
+                r
+            }
             "sleep" => {
                 let ms = act.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
                 if ms > 0 {
@@ -213,6 +272,9 @@ pub async fn run_actions(state: &AppState, actions: &[Value], default_window: &s
     }
 
     state.acting.store(false, Ordering::SeqCst);
+    if !state.paused.load(Ordering::SeqCst) {
+        state.overlay.set_mode("idle");
+    }
     let total_ms = (t_batch.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
     json!({
         "ok": true,

@@ -5,6 +5,7 @@ Does NOT modify core SkyEye files — imports SkyClient directly from the parent
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -19,6 +20,10 @@ if str(ROOT) not in sys.path:
 from sky import SkyClient  # noqa: E402
 
 DAEMON_SCRIPT = ROOT / "daemon.py"
+RUST_CANDIDATES = (
+    ROOT / "skyeye-rs" / "target" / "release" / "skyeye.exe",
+    ROOT / "skyeye.exe",
+)
 DETACHED_FLAGS = (
     subprocess.DETACHED_PROCESS
     | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -51,6 +56,11 @@ class SkyEyeBridge:
             return st
 
         cmd = [sys.executable, str(DAEMON_SCRIPT)]
+        if os.environ.get("SKYEYE_USE_PYTHON") != "1":
+            for cand in RUST_CANDIDATES:
+                if cand.exists():
+                    cmd = [str(cand)]
+                    break
         if not overlay:
             cmd.append("--no-overlay")
 

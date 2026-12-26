@@ -38,6 +38,7 @@ enum UiaReq {
         hwnd: isize,
         window: String,
         as_text: bool,
+        diff_only: bool,
         reply: oneshot::Sender<Value>,
     },
     InvokeRef {
@@ -67,6 +68,7 @@ impl UiaHandle {
         hwnd: isize,
         window: String,
         as_text: bool,
+        diff_only: bool,
     ) -> Value {
         let (reply, recv) = oneshot::channel();
         if self
@@ -76,6 +78,7 @@ impl UiaHandle {
                 hwnd,
                 window,
                 as_text,
+                diff_only,
                 reply,
             })
             .is_err()
@@ -194,6 +197,8 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
 
         let mut gen: u64 = 0;
         let mut handle_cache: HashMap<String, IUIAutomationElement> = HashMap::new();
+        let mut prev_window = String::new();
+        let mut prev_map: HashMap<String, (i32, i32, bool)> = HashMap::new();
 
         while let Ok(req) = rx.recv() {
             match req {
@@ -202,6 +207,7 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                     hwnd,
                     window,
                     as_text,
+                    diff_only,
                     reply,
                 } => {
                     let mut target_hwnd = hwnd;
@@ -298,21 +304,54 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                         }
                     }
 
+                    let mut cur_map: HashMap<String, (i32, i32, bool)> = HashMap::new();
+                    let mut changed_items: Vec<&UiItem> = Vec::new();
+                    let mut unchanged_count = 0usize;
+                    let same_window = diff_only && !prev_window.is_empty() && prev_window == win_title;
+                    for it in &items {
+                        let key = format!("{}|{}", it.control_type, it.name);
+                        let sig = (it.x, it.y, it.password);
+                        if same_window && prev_map.get(&key) == Some(&sig) {
+                            unchanged_count += 1;
+                        } else {
+                            changed_items.push(it);
+                        }
+                        cur_map.insert(key, sig);
+                    }
+                    prev_window = win_title.clone();
+                    prev_map = cur_map;
+
                     if as_text {
-                        let mut lines = Vec::with_capacity(items.len() + 1);
-                        lines.push(format!("WINDOW: {win_title} ({} controls)", items.len()));
-                        for it in &items {
-                            let pw = if it.password { " [PW]" } else { "" };
+                        let mut lines = Vec::with_capacity(changed_items.len() + 2);
+                        if same_window {
                             lines.push(format!(
-                                "[{}] {}{} \"{}\" @ ({},{})",
-                                it.elem_ref, it.control_type, pw, it.name, it.x, it.y
+                                "WINDOW: {win_title} (diff: {} changed, {unchanged_count} unchanged)",
+                                changed_items.len()
                             ));
+                            for it in &changed_items {
+                                let pw = if it.password { " [PW]" } else { "" };
+                                lines.push(format!(
+                                    "[{}] {}{} \"{}\" @ ({},{})",
+                                    it.elem_ref, it.control_type, pw, it.name, it.x, it.y
+                                ));
+                            }
+                        } else {
+                            lines.push(format!("WINDOW: {win_title} ({} controls)", items.len()));
+                            for it in &items {
+                                let pw = if it.password { " [PW]" } else { "" };
+                                lines.push(format!(
+                                    "[{}] {}{} \"{}\" @ ({},{})",
+                                    it.elem_ref, it.control_type, pw, it.name, it.x, it.y
+                                ));
+                            }
                         }
                         let _ = reply.send(json!({
                             "ok": true,
                             "gen": gen,
                             "window": win_title,
                             "count": items.len(),
+                            "diff": same_window,
+                            "unchanged_count": unchanged_count,
                             "text": lines.join("\n"),
                         }));
                     } else {
@@ -321,6 +360,8 @@ fn uia_worker_main(rx: mpsc::Receiver<UiaReq>) {
                             "gen": gen,
                             "window": win_title,
                             "count": items.len(),
+                            "diff": same_window,
+                            "unchanged_count": unchanged_count,
                             "items": items,
                         }));
                     }

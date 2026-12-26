@@ -56,7 +56,7 @@ class SkyEyeSenseTests(unittest.TestCase):
         self.assertIn("elevated", wl["windows"][0])
         st = self.bridge.status()
         self.assertTrue(st.get("ok"))
-        self.assertEqual(st.get("uia_engine"), "fastuia-exe-v1.0.0")
+        self.assertIn(st.get("uia_engine"), ("fastuia-exe-v1.0.0", "rust-uia8-v2"))
 
     def test_02_video_ring_and_contact_sheet(self) -> None:
         cap = SenseCapture(skyeye_bridge=self.bridge)
